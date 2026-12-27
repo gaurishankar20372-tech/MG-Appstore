@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="MG AppStore Icon">
+  <rect width="512" height="512" rx="112" fill="#0b1120" />
+  <path
+    d="M256 76L124 134v114c0 92 56 171 132 198 76-27 132-106 132-198V134L256 76z"
+    fill="none"
+    stroke="#10b981"
+    stroke-width="28"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M214 190l112 66-112 66V190z"
+    fill="#3b82f6"
+    stroke="#34d399"
+    stroke-width="10"
+    stroke-linejoin="round"
+  />
+</svg>
