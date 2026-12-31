@@ -1,0 +1,11 @@
+node_modules/
+dist/
+dev-dist/
+android/
+apk-output/
+uploads/
+.env
+*.apk
+*.jks
+*.keystore
+tsconfig.tsbuildinfo

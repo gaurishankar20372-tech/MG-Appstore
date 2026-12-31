@@ -18,3 +18,13 @@ npm run dev
 ```
 
 The app runs on `http://0.0.0.0:3000`.
+
+## Build Android APK via GitHub Actions
+
+This repository includes `.github/workflows/build-apk.yml`, `capacitor.config.json`, and `scripts/configure-android-apk.mjs` to build installable `.apk` files automatically on GitHub Actions:
+
+1. Push your code to GitHub (on `main` or `master`, or run **Actions → Build Android APK → Run workflow** manually).
+2. Download `MG-AppStore-APK` from the workflow run's **Artifacts** section (`MG-AppStore-debug.apk`).
+3. *(Optional)* Set a repository variable `APP_URL` (e.g. your deployed HTTPS URL) to wrap your live hosted store in the APK, or leave it blank to bundle `dist/` offline inside the APK.
+4. *(Optional)* Add secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` to produce signed release APKs (`MG-AppStore-release.apk`) and tag releases (`v*`).
+
