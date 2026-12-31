@@ -204,11 +204,15 @@
         },
         "packageName": {
           "type": "string",
-          "minLength": 3,
+          "minLength": 5,
           "maxLength": 200,
-          "pattern": "^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$"
+          "pattern": "^[a-z][a-z0-9_]{1,}(\\.[a-z][a-z0-9_]{1,})+$"
         },
         "apkUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "testPlayUrl": {
           "type": "string",
           "maxLength": 1000
         },
@@ -327,7 +331,7 @@
     },
     "DownloadRecord": {
       "title": "DownloadRecord",
-      "description": "Immutable record of an authenticated user downloading an approved app",
+      "description": "Download history record of an authenticated user installing an approved app (removable by the owner)",
       "type": "object",
       "properties": {
         "userId": {
@@ -369,6 +373,52 @@
         "appCategory",
         "appVersion",
         "downloadedAt"
+      ]
+    },
+    "InstalledAppRecord": {
+      "title": "InstalledAppRecord",
+      "description": "Per-user active installed app/game state shown on Home Window until uninstalled",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "appId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "appName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "appCategory": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "appVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "installedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "appId",
+        "appName",
+        "appCategory",
+        "appVersion",
+        "installedAt"
       ]
     },
     "AppReview": {
@@ -484,6 +534,10 @@
     "/users/{userId}/private/{infoId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
       "description": "User private PII document (email address)"
+    },
+    "/users/{userId}/installed/{appId}": {
+      "schema": { "$ref": "#/entities/InstalledAppRecord" },
+      "description": "Per-user currently installed apps/games shown on Home Window until uninstalled"
     },
     "/developer_requests/{requestId}": {
       "schema": { "$ref": "#/entities/DeveloperRequest" },

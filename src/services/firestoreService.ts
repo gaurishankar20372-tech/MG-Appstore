@@ -9,10 +9,14 @@ import {
   limit,
   query,
   serverTimestamp,
+  setDoc,
   Timestamp,
   updateDoc,
   where,
   writeBatch,
+  type DocumentReference,
+  type DocumentSnapshot,
+  type WriteBatch,
 } from "firebase/firestore";
 import { auth, db } from "../firebase";
 import {
@@ -30,17 +34,24 @@ import {
   type DeveloperRequestInput,
   type DeveloperRequestStatus,
   type DownloadRecord,
+  type InstalledAppRecord,
   type InternetMode,
   type StoreApp,
   type User,
   type UserRole,
 } from "../types/store";
-import { analyzeApkFile, type ApkScanReport } from "../utils/apkScanner";
+import {
+  analyzeApkFile,
+  validateRealPackageName,
+  type ApkScanReport,
+} from "../utils/apkScanner";
+import { getStoreItemLabel } from "../utils/appVisuals";
 import {
   isRealApkDownloadUrl,
   isSafeExternalApkUrl,
   isSafeHttpUrl,
   isSafeImageRef,
+  isSafePublicHttpsUrl,
 } from "../utils/mediaProcessor";
 
 export enum OperationType {
@@ -107,7 +118,7 @@ export async function uploadApkBinaryToServer(
 ): Promise<UploadedApkInfo> {
   const idToken = await auth.currentUser?.getIdToken();
   if (!idToken) {
-    throw new Error("APK अपलोड करने के लिए कृपया फिर से Sign In करें।");
+    throw new Error("ऐप/गेम पैकेज अपलोड करने के लिए कृपया फिर से Sign In करें।");
   }
 
   return new Promise((resolve, reject) => {
@@ -148,18 +159,18 @@ export async function uploadApkBinaryToServer(
         reject(
           new Error(
             body.message ||
-              `APK फ़ाइल सर्वर पर अपलोड नहीं हो सकी (HTTP ${xhr.status})।`
+              `ऐप/गेम पैकेज फ़ाइल सर्वर पर अपलोड नहीं हो सकी (HTTP ${xhr.status})।`
           )
         );
       }
     };
 
     xhr.onerror = () => {
-      reject(new Error("नेटवर्क त्रुटि: APK फ़ाइल अपलोड नहीं हो सकी।"));
+      reject(new Error("नेटवर्क त्रुटि: ऐप/गेम पैकेज फ़ाइल अपलोड नहीं हो सकी।"));
     };
 
     xhr.onabort = () => {
-      reject(new Error("APK अपलोड रद्द कर दिया गया।"));
+      reject(new Error("पैकेज फ़ाइल अपलोड रद्द कर दिया गया।"));
     };
 
     xhr.send(file);
@@ -205,6 +216,11 @@ function mapAppDoc(id: string, data: Record<string, unknown>): StoreApp {
     version: String(data.version || "1.0.0"),
     packageName: String(data.packageName || ""),
     apkUrl: typeof data.apkUrl === "string" ? data.apkUrl : null,
+    testPlayUrl:
+      typeof data.testPlayUrl === "string" &&
+      isSafePublicHttpsUrl(data.testPlayUrl, VALIDATION_LIMITS.TEST_PLAY_URL_MAX)
+        ? data.testPlayUrl.trim()
+        : null,
     apkFileName: typeof data.apkFileName === "string" ? data.apkFileName : null,
     apkSizeBytes: typeof data.apkSizeBytes === "number" ? data.apkSizeBytes : null,
     iconUrl: typeof data.iconUrl === "string" ? data.iconUrl : null,
@@ -301,6 +317,21 @@ function mapDownloadDoc(id: string, data: Record<string, unknown>): DownloadReco
     appCategory: String(data.appCategory || "Tools"),
     appVersion: String(data.appVersion || "1.0.0"),
     downloadedAt: formatTimestamp(data.downloadedAt),
+  };
+}
+
+function mapInstalledAppDoc(
+  id: string,
+  data: Record<string, unknown>
+): InstalledAppRecord {
+  return {
+    id,
+    userId: String(data.userId || ""),
+    appId: String(data.appId || id),
+    appName: String(data.appName || "Unknown App"),
+    appCategory: String(data.appCategory || "Tools"),
+    appVersion: String(data.appVersion || "1.0.0"),
+    installedAt: formatTimestamp(data.installedAt),
   };
 }
 
@@ -426,7 +457,7 @@ async function syncUserProfileInternal(
       if (typeof privData.email === "string" && privData.email) {
         privateEmail = privData.email;
       }
-    } else if (firebaseUser.emailVerified && firebaseUser.email) {
+    } else if (firebaseUser.email) {
       const batch = writeBatch(db);
       batch.set(privRef, {
         uid,
@@ -518,7 +549,7 @@ export async function getApprovedApps(category = ""): Promise<StoreApp[]> {
     const q = query(
       collection(db, path),
       where("status", "==", "approved"),
-      limit(100)
+      limit(250)
     );
     const snapshot = await getDocs(q);
     let apps = snapshot.docs.map((d) => mapAppDoc(d.id, d.data()));
@@ -546,47 +577,161 @@ export async function getApprovedAppById(appId: string): Promise<StoreApp | null
   }
 }
 
-export async function triggerApkBrowserDownload(app: StoreApp): Promise<void> {
+export function getSafeApkDownloadFilename(
+  app: Pick<StoreApp, "apkFileName" | "packageName" | "version">
+): string {
+  return (
+    app.apkFileName ||
+    `${app.packageName.replace(/[^a-zA-Z0-9.-]/g, "_")}-v${app.version}.apk`
+  );
+}
+
+export async function triggerApkBrowserDownload(
+  app: StoreApp,
+  skipHeadProbe = false
+): Promise<void> {
+  const itemLabel = getStoreItemLabel(app.category, "hi");
   if (!isRealApkDownloadUrl(app.apkUrl)) {
     throw new Error(
-      "इस ऐप की असली .apk फ़ाइल अभी उपलब्ध नहीं है। डेवलपर से वास्तविक APK अपलोड करने का अनुरोध करें।"
+      `इस ${itemLabel} की असली इंस्टॉलर फ़ाइल अभी उपलब्ध नहीं है। डेवलपर से वास्तविक ${itemLabel} पैकेज अपलोड करने का अनुरोध करें।`
     );
   }
 
   const apkUrl = app.apkUrl!.trim();
-  if (apkUrl.startsWith("/api/apks/")) {
+  const isServerHosted = apkUrl.startsWith("/api/apks/");
+  if (isServerHosted && !skipHeadProbe) {
     const probe = await fetch(apkUrl, { method: "HEAD" });
     if (!probe.ok) {
       throw new Error(
-        "यह APK पैकेज फ़ाइल अभी सर्वर पर उपलब्ध नहीं है। कृपया डेवलपर से APK पुनः अपलोड करने को कहें।"
+        `यह ${itemLabel} इंस्टॉलर फ़ाइल अभी सर्वर पर उपलब्ध नहीं है। कृपया डेवलपर से इसे पुनः अपलोड करने को कहें।`
       );
     }
   }
 
-  const safeName =
-    app.apkFileName ||
-    `${app.packageName.replace(/[^a-zA-Z0-9.-]/g, "_")}-v${app.version}.apk`;
+  const safeName = getSafeApkDownloadFilename(app);
 
   const anchor = document.createElement("a");
   anchor.href = apkUrl;
   anchor.download = safeName;
-  anchor.rel = "noopener noreferrer";
+  if (!isServerHosted) {
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+  }
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
+}
+
+export async function isAppInstalledInFirestore(
+  userId: string,
+  appId: string
+): Promise<boolean> {
+  const path = `users/${userId}/installed/${appId}`;
+  try {
+    const snap = await getDoc(doc(db, "users", userId, "installed", appId));
+    return snap.exists();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function getUserInstalledApps(
+  userId: string
+): Promise<InstalledAppRecord[]> {
+  const path = `users/${userId}/installed`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, "users", userId, "installed"), limit(100))
+    );
+    return snap.docs
+      .map((d) => mapInstalledAppDoc(d.id, d.data()))
+      .sort(
+        (a, b) =>
+          new Date(b.installedAt).getTime() - new Date(a.installedAt).getTime()
+      );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function uninstallAppFromLibrary(
+  appId: string,
+  user: User
+): Promise<void> {
+  const path = `users/${user.uid}/installed/${appId}`;
+  try {
+    await deleteDoc(doc(db, "users", user.uid, "installed", appId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteDownloadHistoryEntry(
+  downloadId: string,
+  appId: string,
+  user: User,
+  alsoUninstall: boolean
+): Promise<void> {
+  const path = alsoUninstall
+    ? `downloads/${downloadId} & users/${user.uid}/installed/${appId}`
+    : `downloads/${downloadId}`;
+  try {
+    if (alsoUninstall) {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, "downloads", downloadId));
+      batch.delete(doc(db, "users", user.uid, "installed", appId));
+      await batch.commit();
+    } else {
+      await deleteDoc(doc(db, "downloads", downloadId));
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
 }
 
 export async function recordAppDownload(
   app: StoreApp,
   user: User | null
 ): Promise<{ recordedInHistory: boolean }> {
-  await triggerApkBrowserDownload(app);
+  const itemLabel = getStoreItemLabel(app.category, "hi");
+
+  if (!isRealApkDownloadUrl(app.apkUrl)) {
+    throw new Error(
+      `इस ${itemLabel} की असली इंस्टॉलर फ़ाइल अभी उपलब्ध नहीं है। डेवलपर से वास्तविक ${itemLabel} पैकेज अपलोड करने का अनुरोध करें।`
+    );
+  }
+
+  const apkUrl = app.apkUrl!.trim();
+  const isServerHosted = apkUrl.startsWith("/api/apks/");
+
+  const [alreadyInstalled, probeOk] = await Promise.all([
+    user ? isAppInstalledInFirestore(user.uid, app.id) : Promise.resolve(false),
+    isServerHosted
+      ? fetch(apkUrl, { method: "HEAD" })
+          .then((r) => r.ok)
+          .catch(() => false)
+      : Promise.resolve(true),
+  ]);
+
+  if (alreadyInstalled) {
+    throw new Error(
+      `यह ${itemLabel} (${app.name}) पहले से आपके होम विंडो पर इंस्टॉल है। दोबारा इंस्टॉल करने से पहले My Library से इसे अनइन्स्टॉल (Uninstall) करें।`
+    );
+  }
+
+  if (isServerHosted && !probeOk) {
+    throw new Error(
+      `यह ${itemLabel} इंस्टॉलर फ़ाइल अभी सर्वर पर उपलब्ध नहीं है। कृपया डेवलपर से इसे पुनः अपलोड करने को कहें।`
+    );
+  }
+
+  await triggerApkBrowserDownload(app, true);
 
   if (!user) {
     return { recordedInHistory: false };
   }
 
-  const batchPath = `downloads & apps/${app.id}`;
+  const batchPath = `downloads, users/${user.uid}/installed/${app.id} & apps/${app.id}`;
   try {
     const batch = writeBatch(db);
     const downloadRef = doc(collection(db, "downloads"));
@@ -597,6 +742,14 @@ export async function recordAppDownload(
       appCategory: app.category.slice(0, VALIDATION_LIMITS.CATEGORY_MAX),
       appVersion: app.version.slice(0, VALIDATION_LIMITS.VERSION_MAX),
       downloadedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, "users", user.uid, "installed", app.id), {
+      userId: user.uid,
+      appId: app.id,
+      appName: app.name.slice(0, VALIDATION_LIMITS.APP_NAME_MAX),
+      appCategory: app.category.slice(0, VALIDATION_LIMITS.CATEGORY_MAX),
+      appVersion: app.version.slice(0, VALIDATION_LIMITS.VERSION_MAX),
+      installedAt: serverTimestamp(),
     });
     batch.update(doc(db, "apps", app.id), {
       downloads: increment(1),
@@ -696,6 +849,7 @@ export async function submitDeveloperApp(
   const iconUrl = input.iconUrl.trim();
   const privacyPolicyUrl = input.privacyPolicyUrl.trim();
   const externalApkUrl = (input.externalApkUrl || "").trim();
+  const testPlayUrl = (input.testPlayUrl || "").trim();
   const screenshots = (input.screenshots || [])
     .map((s) => s.trim())
     .filter(Boolean)
@@ -712,39 +866,49 @@ export async function submitDeveloperApp(
     .trim()
     .slice(0, VALIDATION_LIMITS.WHATS_NEW_MAX);
 
+  const itemLabel = getStoreItemLabel(category, "hi");
+
   if (!name || !description || !category || !version || !packageName) {
-    return { success: false, message: "कृपया ऐप की सभी जानकारी भरें।" };
+    return { success: false, message: `कृपया ${itemLabel} की सभी जानकारी भरें।` };
   }
   if (!iconUrl || !isSafeImageRef(iconUrl, VALIDATION_LIMITS.ICON_MAX_LENGTH)) {
     return {
       success: false,
-      message:
-        "कृपया ऐप आइकॉन (PNG/JPG/WebP अपलोड या मान्य https:// लिंक) अवश्य जोड़ें।",
+      message: `कृपया ${itemLabel} का आइकॉन (PNG/JPG/WebP अपलोड या मान्य https:// लिंक) अवश्य जोड़ें।`,
     };
   }
   if (
     !privacyPolicyUrl ||
+    privacyPolicyUrl.length < 10 ||
     privacyPolicyUrl.length > VALIDATION_LIMITS.PRIVACY_URL_MAX ||
     !isSafeHttpUrl(privacyPolicyUrl)
   ) {
     return {
       success: false,
       message:
-        "कृपया मान्य Privacy Policy URL दर्ज करें (https:// से शुरू होना आवश्यक है)।",
+        "कृपया मान्य Privacy Policy URL दर्ज करें (https:// से शुरू और कम से कम 10 अक्षर)।",
     };
   }
   if (externalApkUrl && !isSafeExternalApkUrl(externalApkUrl)) {
     return {
       success: false,
+      message: `कृपया मान्य Direct ${itemLabel} Download URL दर्ज करें (केवल https:// से शुरू होने वाला सीधा लिंक स्वीकार है)।`,
+    };
+  }
+  if (
+    testPlayUrl &&
+    !isSafePublicHttpsUrl(testPlayUrl, VALIDATION_LIMITS.TEST_PLAY_URL_MAX)
+  ) {
+    return {
+      success: false,
       message:
-        "कृपया मान्य Direct APK Download URL दर्ज करें (केवल https:// से शुरू होने वाला सीधा लिंक स्वीकार है)।",
+        "कृपया Admin Test / Play Link के लिए मान्य सार्वजनिक https:// URL दर्ज करें।",
     };
   }
   if (!scannedApk && !externalApkUrl) {
     return {
       success: false,
-      message:
-        "कृपया असली .apk पैकेज फ़ाइल चुनें (या उसका Direct https:// APK लिंक जोड़ें) ताकि यूज़र्स असली ऐप डाउनलोड कर सकें।",
+      message: `कृपया असली ${itemLabel} इंस्टॉलर पैकेज फ़ाइल चुनें (या उसका Direct https:// डाउनलोड लिंक जोड़ें) ताकि यूज़र्स असली ${itemLabel} इंस्टॉल कर सकें।`,
     };
   }
   for (const shot of screenshots) {
@@ -756,7 +920,7 @@ export async function submitDeveloperApp(
     }
   }
   if (name.length > VALIDATION_LIMITS.APP_NAME_MAX) {
-    return { success: false, message: "App Name अधिकतम 150 अक्षरों का हो सकता है।" };
+    return { success: false, message: `${itemLabel} का नाम अधिकतम 150 अक्षरों का हो सकता है।` };
   }
   if (description.length > VALIDATION_LIMITS.DESCRIPTION_MAX) {
     return { success: false, message: "Description अधिकतम 2000 अक्षरों का हो सकता है।" };
@@ -767,21 +931,62 @@ export async function submitDeveloperApp(
   if (version.length > VALIDATION_LIMITS.VERSION_MAX) {
     return { success: false, message: "Version अधिकतम 30 अक्षरों का हो सकता है।" };
   }
-  if (
-    packageName.length > VALIDATION_LIMITS.PACKAGE_NAME_MAX ||
-    !VALIDATION_LIMITS.PACKAGE_NAME_REGEX.test(packageName)
-  ) {
-    return {
-      success: false,
-      message: "मान्य Package Name दर्ज करें (जैसे com.example.myapp)।",
-    };
-  }
 
   if (scannedApk && scannedApk.report.scanStatus === "blocked") {
     return {
       success: false,
-      message: `सुरक्षा जाँच में APK ब्लॉक की गई: ${scannedApk.report.scanSummary}`,
+      message: `सुरक्षा जाँच में ${itemLabel} पैकेज ब्लॉक किया गया: ${scannedApk.report.scanSummary}`,
     };
+  }
+
+  if (
+    scannedApk &&
+    (!scannedApk.report.hasValidManifest || !scannedApk.report.hasDexCode)
+  ) {
+    return {
+      success: false,
+      message: `यह फ़ाइल एक वास्तविक compiled Android ${itemLabel} बिल्ड नहीं है (AndroidManifest.xml और DEX कोड दोनों अनिवार्य हैं)। इसलिए इसे अप्रूवल के लिए लॉन्च नहीं किया जा सकता।`,
+    };
+  }
+
+  const pkgCheck = validateRealPackageName(packageName, {
+    detectedPackageName: scannedApk?.report.detectedPackageName,
+  });
+  if (!pkgCheck.valid) {
+    return {
+      success: false,
+      message: pkgCheck.message,
+    };
+  }
+
+  // Verify packageName is not already registered in approved store or by same developer
+  try {
+    const [approvedDupSnap, ownDupSnap] = await Promise.all([
+      getDocs(
+        query(
+          collection(db, "apps"),
+          where("status", "==", "approved"),
+          where("packageName", "==", packageName),
+          limit(1)
+        )
+      ),
+      getDocs(
+        query(
+          collection(db, "apps"),
+          where("developerId", "==", user.uid),
+          where("packageName", "==", packageName),
+          limit(1)
+        )
+      ),
+    ]);
+    if (!approvedDupSnap.empty || !ownDupSnap.empty) {
+      return {
+        success: false,
+        message: `Package Name '${packageName}' पहले से स्टोर पर पंजीकृत है। कृपया अपने ${itemLabel} का यूनिक असली Package Name दर्ज करें (अप्रूवल से पहले ही सत्यापन असफल)।`,
+      };
+    }
+  } catch {
+    // Rules-safe query fallback if index/offline issue occurs; rules still guard create
   }
 
   let finalApkUrl: string | null = null;
@@ -823,6 +1028,7 @@ export async function submitDeveloperApp(
       version,
       packageName,
       apkUrl: finalApkUrl,
+      testPlayUrl: testPlayUrl ? testPlayUrl.slice(0, VALIDATION_LIMITS.TEST_PLAY_URL_MAX) : null,
       apkFileName: safeFileName,
       apkSizeBytes,
       iconUrl,
@@ -836,15 +1042,17 @@ export async function submitDeveloperApp(
       whatsNew: whatsNew || null,
       rejectionReason: null,
       scanStatus: report ? report.scanStatus : "not_scanned",
-      scanScore: report ? report.scanScore : null,
+      scanScore: report ? Math.round(report.scanScore) : null,
       scanSummary: report ? report.scanSummary.slice(0, 500) : null,
-      junkFilesCount: report ? report.junkFilesCount : null,
-      harmfulFilesCount: report ? report.harmfulFilesCount : null,
+      junkFilesCount: report ? Math.round(report.junkFilesCount) : null,
+      harmfulFilesCount: report ? Math.round(report.harmfulFilesCount) : null,
       hasValidManifest: report ? report.hasValidManifest : null,
       hasDexCode: report ? report.hasDexCode : null,
       hasSignature: report ? report.hasSignature : null,
       developerId: user.uid,
-      developerName: user.name.slice(0, VALIDATION_LIMITS.NAME_MAX),
+      developerName:
+        (user.name || "Developer").trim().slice(0, VALIDATION_LIMITS.NAME_MAX) ||
+        "Developer",
       status: "pending",
       downloads: 0,
       createdAt: serverTimestamp(),
@@ -856,8 +1064,8 @@ export async function submitDeveloperApp(
       success: true,
       appId: appRef.id,
       message: report
-        ? "असली APK फ़ाइल और सुरक्षा स्कैन रिपोर्ट सफलतापूर्वक सेव होकर Admin समीक्षा के लिए Submit हो गई।"
-        : "आपका ऐप और Direct APK लिंक Admin समीक्षा के लिए सफलतापूर्वक Submit हो गया है।",
+        ? `असली ${itemLabel} पैकेज और सुरक्षा स्कैन रिपोर्ट सफलतापूर्वक सेव होकर Admin समीक्षा के लिए Submit हो गई।`
+        : `आपका ${itemLabel} और Direct डाउनलोड लिंक Admin समीक्षा के लिए सफलतापूर्वक Submit हो गया है।`,
     };
   } catch (error) {
     if (uploadedServerApkUrl) {
@@ -886,6 +1094,7 @@ export async function updateDeveloperApp(
   const iconUrl = input.iconUrl.trim();
   const privacyPolicyUrl = input.privacyPolicyUrl.trim();
   const externalApkUrl = (input.externalApkUrl || "").trim();
+  const testPlayUrl = (input.testPlayUrl || "").trim();
   const screenshots = (input.screenshots || [])
     .map((s) => s.trim())
     .filter(Boolean)
@@ -913,18 +1122,29 @@ export async function updateDeveloperApp(
   }
   if (
     !privacyPolicyUrl ||
+    privacyPolicyUrl.length < 10 ||
     privacyPolicyUrl.length > VALIDATION_LIMITS.PRIVACY_URL_MAX ||
     !isSafeHttpUrl(privacyPolicyUrl)
   ) {
     return {
       success: false,
-      message: "कृपया मान्य Privacy Policy URL दर्ज करें (https:// से शुरू)।",
+      message: "कृपया मान्य Privacy Policy URL दर्ज करें (https:// से शुरू और कम से कम 10 अक्षर)।",
     };
   }
   if (externalApkUrl && !isSafeExternalApkUrl(externalApkUrl)) {
     return {
       success: false,
-      message: "कृपया मान्य Direct HTTPS APK Download URL दर्ज करें।",
+      message: "कृपया मान्य Direct HTTPS Download URL दर्ज करें।",
+    };
+  }
+  if (
+    testPlayUrl &&
+    !isSafePublicHttpsUrl(testPlayUrl, VALIDATION_LIMITS.TEST_PLAY_URL_MAX)
+  ) {
+    return {
+      success: false,
+      message:
+        "कृपया Admin Test / Play Link के लिए मान्य सार्वजनिक https:// URL दर्ज करें।",
     };
   }
   for (const shot of screenshots) {
@@ -955,6 +1175,9 @@ export async function updateDeveloperApp(
     version,
     iconUrl,
     privacyPolicyUrl,
+    testPlayUrl: testPlayUrl
+      ? testPlayUrl.slice(0, VALIDATION_LIMITS.TEST_PLAY_URL_MAX)
+      : null,
     screenshots,
     internetMode,
     sharesUserData,
@@ -973,6 +1196,15 @@ export async function updateDeveloperApp(
         ? derivedName
         : `${app.packageName}-v${version}.apk`
     ).slice(0, 255);
+    updatePayload.apkSizeBytes = null;
+    updatePayload.scanStatus = "not_scanned";
+    updatePayload.scanScore = null;
+    updatePayload.scanSummary = null;
+    updatePayload.junkFilesCount = null;
+    updatePayload.harmfulFilesCount = null;
+    updatePayload.hasValidManifest = null;
+    updatePayload.hasDexCode = null;
+    updatePayload.hasSignature = null;
   }
 
   const path = `apps/${app.id}`;
@@ -1001,7 +1233,8 @@ export async function updateDeveloperApp(
 }
 
 export async function deleteStoreApp(
-  appId: string
+  appId: string,
+  options?: { isAdmin?: boolean }
 ): Promise<{ success: boolean; message: string }> {
   const path = `apps/${appId}`;
   try {
@@ -1012,12 +1245,51 @@ export async function deleteStoreApp(
         ? (snap.data().apkUrl as string)
         : "";
 
-    await deleteDoc(appRef);
+    // 1. Delete hosted installer binary while ownership metadata is still intact
     await deleteUploadedApkByUrl(existingApkUrl, appId);
+
+    // 2. Delete all user reviews under apps/{appId}/reviews before deleting parent doc
+    const reviewsCol = collection(db, "apps", appId, "reviews");
+    while (true) {
+      const revSnap = await getDocs(query(reviewsCol, limit(400)));
+      if (revSnap.empty) break;
+      const revBatch = writeBatch(db);
+      for (const revDoc of revSnap.docs) {
+        revBatch.delete(revDoc.ref);
+      }
+      await revBatch.commit();
+      if (revSnap.size < 400) break;
+    }
+
+    // 3. When deleted by Admin, remove any app_reports linked to this app
+    if (options?.isAdmin) {
+      try {
+        const repSnap = await getDocs(
+          query(
+            collection(db, "app_reports"),
+            where("appId", "==", appId),
+            limit(200)
+          )
+        );
+        if (!repSnap.empty) {
+          const repBatch = writeBatch(db);
+          for (const repDoc of repSnap.docs) {
+            repBatch.delete(repDoc.ref);
+          }
+          await repBatch.commit();
+        }
+      } catch {
+        // Non-fatal report cleanup
+      }
+    }
+
+    // 4. Delete the app document itself from Firestore
+    await deleteDoc(appRef);
 
     return {
       success: true,
-      message: "ऐप स्टोर लिस्टिंग से स्थायी रूप से हटा दिया गया है।",
+      message:
+        "ऐप/गेम और उससे जुड़ी सभी जानकारी, समीक्षाएँ व पैकेज फ़ाइल पूरे ऐप स्टोर से स्थायी रूप से हटा दी गई हैं।",
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
@@ -1065,9 +1337,9 @@ export async function submitAppReview(
 }> {
   const cleanRating = Math.round(Number(input.rating));
   const cleanComment = input.comment.trim();
-  const cleanUserName = (user.name || "Store User")
-    .trim()
-    .slice(0, VALIDATION_LIMITS.NAME_MAX);
+  const cleanUserName =
+    (user.name || "").trim().slice(0, VALIDATION_LIMITS.NAME_MAX) ||
+    "Store User";
 
   if (!Number.isInteger(cleanRating) || cleanRating < 1 || cleanRating > 5) {
     return {
@@ -1199,22 +1471,56 @@ export async function uploadDeveloperApk(
   if (report.scanStatus === "blocked") {
     return {
       success: false,
-      message: `APK सुरक्षा जाँच में ब्लॉक की गई: ${report.scanSummary}`,
+      message: `सुरक्षा जाँच में पैकेज ब्लॉक किया गया: ${report.scanSummary}`,
+      report,
+    };
+  }
+
+  if (!report.hasValidManifest || !report.hasDexCode) {
+    return {
+      success: false,
+      message:
+        "यह फ़ाइल एक वास्तविक compiled Android ऐप/गेम बिल्ड नहीं है (AndroidManifest.xml और DEX कोड दोनों अनिवार्य हैं)।",
       report,
     };
   }
 
   const appRef = doc(db, "apps", appId);
   let previousApkUrl: string | null = null;
+  let existingPackageName: string | null = null;
+  let existingCategory = "Tools";
   try {
     const prevSnap = await getDoc(appRef);
-    if (prevSnap.exists() && typeof prevSnap.data()?.apkUrl === "string") {
-      previousApkUrl = prevSnap.data().apkUrl as string;
+    if (prevSnap.exists()) {
+      const prevData = prevSnap.data();
+      if (typeof prevData?.apkUrl === "string") {
+        previousApkUrl = prevData.apkUrl;
+      }
+      if (typeof prevData?.packageName === "string") {
+        existingPackageName = prevData.packageName;
+      }
+      if (typeof prevData?.category === "string") {
+        existingCategory = prevData.category;
+      }
     }
   } catch {
     // Non-fatal: continue with upload
   }
 
+  if (existingPackageName) {
+    const pkgCheck = validateRealPackageName(existingPackageName, {
+      detectedPackageName: report.detectedPackageName,
+    });
+    if (!pkgCheck.valid) {
+      return {
+        success: false,
+        message: pkgCheck.message,
+        report,
+      };
+    }
+  }
+
+  const itemLabel = getStoreItemLabel(existingCategory, "hi");
   const uploaded = await uploadApkBinaryToServer(file, onUploadProgress);
 
   const path = `apps/${appId}`;
@@ -1245,8 +1551,8 @@ export async function uploadDeveloperApk(
       report,
       message:
         report.scanStatus === "passed"
-          ? `असली APK सर्वर पर अपलोड और सुरक्षा स्कैन पास (${report.scanScore}/100) हुई। Admin Review की प्रतीक्षा है।`
-          : `असली APK सर्वर पर अपलोड हो गई (${report.scanSummary})। Admin Review की प्रतीक्षा है।`,
+          ? `असली ${itemLabel} पैकेज सर्वर पर अपलोड और सुरक्षा स्कैन पास (${report.scanScore}/100) हुआ। Admin Review की प्रतीक्षा है।`
+          : `असली ${itemLabel} पैकेज सर्वर पर अपलोड हो गया (${report.scanSummary})। Admin Review की प्रतीक्षा है।`,
     };
   } catch (error) {
     await deleteUploadedApkByUrl(uploaded.apkUrl);
@@ -1258,28 +1564,41 @@ export async function updateDeveloperExternalApkUrl(
   app: StoreApp,
   externalUrl: string
 ): Promise<{ success: boolean; message: string }> {
+  const itemLabel = getStoreItemLabel(app.category, "hi");
   const cleanUrl = externalUrl.trim();
   if (!isSafeExternalApkUrl(cleanUrl)) {
     return {
       success: false,
-      message:
-        "कृपया मान्य Direct APK Download URL दर्ज करें (https:// से शुरू होना आवश्यक है)।",
+      message: `कृपया मान्य Direct ${itemLabel} Download URL दर्ज करें (https:// से शुरू होना आवश्यक है)।`,
     };
   }
 
   const derivedName = cleanUrl.split("/").pop()?.split("?")[0] || "";
   const safeFileName = (
-    app.apkFileName ||
-    (derivedName.toLowerCase().endsWith(".apk")
+    derivedName.toLowerCase().endsWith(".apk")
       ? derivedName
-      : `${app.packageName}-v${app.version}.apk`)
+      : `${app.packageName}-v${app.version}.apk`
   ).slice(0, 255);
 
+  const isUrlChanged = cleanUrl !== (app.apkUrl || "");
   const path = `apps/${app.id}`;
   try {
     await updateDoc(doc(db, "apps", app.id), {
       apkUrl: cleanUrl.slice(0, 1000),
       apkFileName: safeFileName,
+      ...(isUrlChanged
+        ? {
+            apkSizeBytes: null,
+            scanStatus: "not_scanned",
+            scanScore: null,
+            scanSummary: null,
+            junkFilesCount: null,
+            harmfulFilesCount: null,
+            hasValidManifest: null,
+            hasDexCode: null,
+            hasSignature: null,
+          }
+        : {}),
       rejectionReason: null,
       status: "pending",
       updatedAt: serverTimestamp(),
@@ -1289,8 +1608,7 @@ export async function updateDeveloperExternalApkUrl(
     }
     return {
       success: true,
-      message:
-        "Direct HTTPS APK लिंक सेव हो गया है और Admin समीक्षा के लिए भेज दिया गया है।",
+      message: `Direct HTTPS ${itemLabel} लिंक सेव हो गया है और Admin समीक्षा के लिए भेज दिया गया है।`,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -1514,17 +1832,328 @@ export function generateDeveloperCode(uid: string): string {
   return `MG-DEV-${prefix}-${rand}`.slice(0, VALIDATION_LIMITS.DEVELOPER_CODE_MAX);
 }
 
+const USER_PROFILE_ALLOWED_KEYS = new Set([
+  "uid",
+  "name",
+  "role",
+  "developerIdCode",
+  "country",
+  "preferredLanguage",
+  "acceptedTermsAt",
+  "createdAt",
+  "updatedAt",
+]);
+
+const DEV_REQUEST_ALLOWED_KEYS = new Set([
+  "uid",
+  "applicantName",
+  "studioName",
+  "country",
+  "email",
+  "phoneOrContact",
+  "appPurpose",
+  "portfolioUrl",
+  "status",
+  "developerCode",
+  "adminNote",
+  "acceptedTermsAt",
+  "createdAt",
+  "updatedAt",
+]);
+
+function isCleanUserProfileData(
+  uid: string,
+  data: Record<string, unknown> | undefined
+): boolean {
+  if (!data) return false;
+  const keys = Object.keys(data);
+  if (!keys.every((k) => USER_PROFILE_ALLOWED_KEYS.has(k))) return false;
+  if (
+    data.uid !== uid ||
+    typeof data.name !== "string" ||
+    data.name.length < 1 ||
+    data.name.length > VALIDATION_LIMITS.NAME_MAX ||
+    !(data.createdAt instanceof Timestamp)
+  ) {
+    return false;
+  }
+  if (
+    "country" in data &&
+    data.country !== null &&
+    (typeof data.country !== "string" ||
+      data.country.length > VALIDATION_LIMITS.COUNTRY_MAX)
+  ) {
+    return false;
+  }
+  if (
+    "preferredLanguage" in data &&
+    data.preferredLanguage !== null &&
+    (typeof data.preferredLanguage !== "string" ||
+      data.preferredLanguage.length < 2 ||
+      data.preferredLanguage.length > VALIDATION_LIMITS.LANGUAGE_CODE_MAX ||
+      !/^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$/.test(data.preferredLanguage))
+  ) {
+    return false;
+  }
+  if (
+    "acceptedTermsAt" in data &&
+    data.acceptedTermsAt !== null &&
+    !(data.acceptedTermsAt instanceof Timestamp)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function buildNormalizedUserProfile(
+  uid: string,
+  existingData: Record<string, unknown> | undefined,
+  fallbackName: string,
+  fallbackCountry: string | null,
+  updates: { role: UserRole; developerIdCode: string | null }
+): Record<string, unknown> {
+  const rawName =
+    typeof existingData?.name === "string" && existingData.name.trim()
+      ? existingData.name.trim()
+      : fallbackName.trim() || "MG Store User";
+  const cleanName = rawName.slice(0, VALIDATION_LIMITS.NAME_MAX);
+
+  const rawCountry =
+    typeof existingData?.country === "string" && existingData.country.trim()
+      ? existingData.country.trim()
+      : fallbackCountry?.trim() || null;
+  const cleanCountry = rawCountry
+    ? rawCountry.slice(0, VALIDATION_LIMITS.COUNTRY_MAX)
+    : null;
+
+  const rawLang =
+    typeof existingData?.preferredLanguage === "string" &&
+    /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$/.test(existingData.preferredLanguage) &&
+    existingData.preferredLanguage.length <= VALIDATION_LIMITS.LANGUAGE_CODE_MAX
+      ? existingData.preferredLanguage
+      : null;
+
+  const payload: Record<string, unknown> = {
+    uid,
+    name: cleanName,
+    role: updates.role,
+    developerIdCode: updates.developerIdCode,
+    country: cleanCountry,
+    createdAt:
+      existingData?.createdAt instanceof Timestamp
+        ? existingData.createdAt
+        : serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (rawLang) {
+    payload.preferredLanguage = rawLang;
+  }
+  if (existingData?.acceptedTermsAt instanceof Timestamp) {
+    payload.acceptedTermsAt = existingData.acceptedTermsAt;
+  }
+  return payload;
+}
+
+function queueAdminUserProfileWrite(
+  batch: WriteBatch,
+  userRef: DocumentReference,
+  userSnap: DocumentSnapshot,
+  uid: string,
+  fallbackName: string,
+  fallbackCountry: string | null,
+  updates: { role: UserRole; developerIdCode: string | null }
+) {
+  if (userSnap.exists() && isCleanUserProfileData(uid, userSnap.data())) {
+    batch.update(userRef, {
+      role: updates.role,
+      developerIdCode: updates.developerIdCode,
+      updatedAt: serverTimestamp(),
+    });
+    return;
+  }
+  batch.set(
+    userRef,
+    buildNormalizedUserProfile(
+      uid,
+      userSnap.exists() ? userSnap.data() : undefined,
+      fallbackName,
+      fallbackCountry,
+      updates
+    )
+  );
+}
+
+function isCleanDevRequestData(
+  uid: string,
+  data: Record<string, unknown> | undefined
+): boolean {
+  if (!data) return false;
+  const keys = Object.keys(data);
+  if (!keys.every((k) => DEV_REQUEST_ALLOWED_KEYS.has(k))) return false;
+  return (
+    data.uid === uid &&
+    typeof data.applicantName === "string" &&
+    data.applicantName.length >= 1 &&
+    data.applicantName.length <= VALIDATION_LIMITS.NAME_MAX &&
+    typeof data.studioName === "string" &&
+    data.studioName.length >= 2 &&
+    data.studioName.length <= VALIDATION_LIMITS.STUDIO_NAME_MAX &&
+    typeof data.country === "string" &&
+    data.country.length >= 2 &&
+    data.country.length <= VALIDATION_LIMITS.COUNTRY_MAX &&
+    typeof data.email === "string" &&
+    data.email.length >= 3 &&
+    data.email.length <= 180 &&
+    typeof data.phoneOrContact === "string" &&
+    data.phoneOrContact.length >= 3 &&
+    data.phoneOrContact.length <= VALIDATION_LIMITS.PHONE_MAX &&
+    typeof data.appPurpose === "string" &&
+    data.appPurpose.length >= 10 &&
+    data.appPurpose.length <= VALIDATION_LIMITS.PURPOSE_MAX &&
+    data.createdAt instanceof Timestamp &&
+    (!("portfolioUrl" in data) ||
+      data.portfolioUrl === null ||
+      (typeof data.portfolioUrl === "string" &&
+        data.portfolioUrl.length <= VALIDATION_LIMITS.PORTFOLIO_MAX)) &&
+    (!("acceptedTermsAt" in data) ||
+      data.acceptedTermsAt === null ||
+      data.acceptedTermsAt instanceof Timestamp)
+  );
+}
+
+function padOrFallback(
+  primary: unknown,
+  secondary: string,
+  fallback: string,
+  minLen: number,
+  maxLen: number
+): string {
+  const raw =
+    (typeof primary === "string" && primary.trim()) ||
+    secondary.trim() ||
+    fallback;
+  const sliced = raw.slice(0, maxLen);
+  if (sliced.length >= minLen) return sliced;
+  return `${sliced} ${fallback}`.trim().slice(0, maxLen).padEnd(minLen, ".");
+}
+
+function queueAdminDeveloperRequestWrite(
+  batch: WriteBatch,
+  reqRef: DocumentReference,
+  reqSnap: DocumentSnapshot,
+  reqFallback: DeveloperRequest,
+  updates: {
+    status: DeveloperRequestStatus;
+    developerCode: string | null;
+    adminNote: string;
+  }
+) {
+  const existingData = reqSnap.exists() ? reqSnap.data() : undefined;
+  if (reqSnap.exists() && isCleanDevRequestData(reqFallback.uid, existingData)) {
+    batch.update(reqRef, {
+      status: updates.status,
+      developerCode: updates.developerCode,
+      adminNote: updates.adminNote,
+      updatedAt: serverTimestamp(),
+    });
+    return;
+  }
+
+  const portfolioRaw =
+    typeof existingData?.portfolioUrl === "string"
+      ? existingData.portfolioUrl.trim().slice(0, VALIDATION_LIMITS.PORTFOLIO_MAX)
+      : reqFallback.portfolioUrl
+        ? reqFallback.portfolioUrl.trim().slice(0, VALIDATION_LIMITS.PORTFOLIO_MAX)
+        : null;
+
+  const payload: Record<string, unknown> = {
+    uid: reqFallback.uid,
+    applicantName: padOrFallback(
+      existingData?.applicantName,
+      reqFallback.applicantName,
+      "Developer",
+      1,
+      VALIDATION_LIMITS.NAME_MAX
+    ),
+    studioName: padOrFallback(
+      existingData?.studioName,
+      reqFallback.studioName,
+      "MG Studio",
+      2,
+      VALIDATION_LIMITS.STUDIO_NAME_MAX
+    ),
+    country: padOrFallback(
+      existingData?.country,
+      reqFallback.country,
+      "India",
+      2,
+      VALIDATION_LIMITS.COUNTRY_MAX
+    ),
+    email: padOrFallback(
+      existingData?.email,
+      reqFallback.email,
+      "developer@mgshankartech.com",
+      3,
+      180
+    ),
+    phoneOrContact: padOrFallback(
+      existingData?.phoneOrContact,
+      reqFallback.phoneOrContact,
+      "Not Provided",
+      3,
+      VALIDATION_LIMITS.PHONE_MAX
+    ),
+    appPurpose: padOrFallback(
+      existingData?.appPurpose,
+      reqFallback.appPurpose,
+      "Android applications and mobile games publishing.",
+      10,
+      VALIDATION_LIMITS.PURPOSE_MAX
+    ),
+    portfolioUrl: portfolioRaw || null,
+    status: updates.status,
+    developerCode: updates.developerCode,
+    adminNote: updates.adminNote,
+    createdAt:
+      existingData?.createdAt instanceof Timestamp
+        ? existingData.createdAt
+        : serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (existingData?.acceptedTermsAt instanceof Timestamp) {
+    payload.acceptedTermsAt = existingData.acceptedTermsAt;
+  }
+
+  batch.set(reqRef, payload);
+}
+
 export async function promoteUserToDeveloper(
   userId: string
 ): Promise<{ success: boolean; message: string; developerCode: string }> {
   const path = `users/${userId}`;
   const developerCode = generateDeveloperCode(userId);
+  const userRef = doc(db, "users", userId);
   try {
-    await updateDoc(doc(db, "users", userId), {
-      role: "developer",
-      developerIdCode: developerCode,
-      updatedAt: serverTimestamp(),
-    });
+    const userSnap = await getDoc(userRef);
+    if (userSnap.exists() && isCleanUserProfileData(userId, userSnap.data())) {
+      await updateDoc(userRef, {
+        role: "developer",
+        developerIdCode: developerCode,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(
+        userRef,
+        buildNormalizedUserProfile(
+          userId,
+          userSnap.exists() ? userSnap.data() : undefined,
+          "Developer",
+          null,
+          { role: "developer", developerIdCode: developerCode }
+        )
+      );
+    }
     return {
       success: true,
       developerCode,
@@ -1683,11 +2312,21 @@ export async function submitDeveloperRequest(
   if (portfolioUrl.length > VALIDATION_LIMITS.PORTFOLIO_MAX) {
     return { success: false, message: "Portfolio URL अधिकतम 500 अक्षरों का हो सकता है।" };
   }
+  if (portfolioUrl && !isSafeHttpUrl(portfolioUrl)) {
+    return {
+      success: false,
+      message: "कृपया Portfolio के लिए मान्य https:// या http:// URL दर्ज करें।",
+    };
+  }
 
   const path = `developer_requests/${user.uid}`;
   const reqRef = doc(db, "developer_requests", user.uid);
+  const privRef = doc(db, "users", user.uid, "private", "info");
   try {
-    const existingSnap = await getDoc(reqRef);
+    const [existingSnap, privSnap] = await Promise.all([
+      getDoc(reqRef),
+      getDoc(privRef),
+    ]);
     const passcodeHash = await hashStudioPasscode(user.uid, studioPasscode);
     const cleanName = applicantName.slice(0, VALIDATION_LIMITS.NAME_MAX);
     const cleanStudio = studioName.slice(0, VALIDATION_LIMITS.STUDIO_NAME_MAX);
@@ -1726,11 +2365,20 @@ export async function submitDeveloperRequest(
         country: cleanCountry,
         updatedAt: serverTimestamp(),
       });
-      batch.update(doc(db, "users", user.uid, "private", "info"), {
-        email: cleanEmail,
-        studioPasscodeHash: passcodeHash,
-        updatedAt: serverTimestamp(),
-      });
+      if (privSnap.exists()) {
+        batch.update(privRef, {
+          email: cleanEmail,
+          studioPasscodeHash: passcodeHash,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(privRef, {
+          uid: user.uid,
+          email: cleanEmail,
+          studioPasscodeHash: passcodeHash,
+          updatedAt: serverTimestamp(),
+        });
+      }
       await batch.commit();
 
       const emailRes = await dispatchDeveloperEmailNotification({
@@ -1789,11 +2437,20 @@ export async function submitDeveloperRequest(
       acceptedTermsAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    batch.update(doc(db, "users", user.uid, "private", "info"), {
-      email: cleanEmail,
-      studioPasscodeHash: passcodeHash,
-      updatedAt: serverTimestamp(),
-    });
+    if (privSnap.exists()) {
+      batch.update(privRef, {
+        email: cleanEmail,
+        studioPasscodeHash: passcodeHash,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(privRef, {
+        uid: user.uid,
+        email: cleanEmail,
+        studioPasscodeHash: passcodeHash,
+        updatedAt: serverTimestamp(),
+      });
+    }
     await batch.commit();
 
     const updatedSnap = await getDoc(reqRef);
@@ -1842,19 +2499,30 @@ export async function approveDeveloperRequest(
     adminNote.trim().slice(0, VALIDATION_LIMITS.ADMIN_NOTE_MAX) ||
     "Admin द्वारा Developer ID स्वीकृत की गई।";
 
+  const reqRef = doc(db, "developer_requests", req.uid);
+  const userRef = doc(db, "users", req.uid);
+
   try {
+    const [reqSnap, userSnap] = await Promise.all([
+      getDoc(reqRef),
+      getDoc(userRef),
+    ]);
+
     const batch = writeBatch(db);
-    batch.update(doc(db, "developer_requests", req.uid), {
+    queueAdminDeveloperRequestWrite(batch, reqRef, reqSnap, req, {
       status: "approved",
       developerCode,
       adminNote: cleanNote,
-      updatedAt: serverTimestamp(),
     });
-    batch.update(doc(db, "users", req.uid), {
-      role: "developer",
-      developerIdCode: developerCode,
-      updatedAt: serverTimestamp(),
-    });
+    queueAdminUserProfileWrite(
+      batch,
+      userRef,
+      userSnap,
+      req.uid,
+      req.applicantName,
+      req.country || null,
+      { role: "developer", developerIdCode: developerCode }
+    );
     await batch.commit();
 
     const emailRes = await dispatchDeveloperEmailNotification({
@@ -1888,19 +2556,30 @@ export async function rejectDeveloperRequest(
     adminNote.trim().slice(0, VALIDATION_LIMITS.ADMIN_NOTE_MAX) ||
     "Admin द्वारा आपका डेवलपर खाता अस्वीकार/निलंबित किया गया है।";
 
+  const reqRef = doc(db, "developer_requests", req.uid);
+  const userRef = doc(db, "users", req.uid);
+
   try {
+    const [reqSnap, userSnap] = await Promise.all([
+      getDoc(reqRef),
+      getDoc(userRef),
+    ]);
+
     const batch = writeBatch(db);
-    batch.update(doc(db, "developer_requests", req.uid), {
+    queueAdminDeveloperRequestWrite(batch, reqRef, reqSnap, req, {
       status: "rejected",
       developerCode: null,
       adminNote: cleanNote,
-      updatedAt: serverTimestamp(),
     });
-    batch.update(doc(db, "users", req.uid), {
-      role: "user",
-      developerIdCode: null,
-      updatedAt: serverTimestamp(),
-    });
+    queueAdminUserProfileWrite(
+      batch,
+      userRef,
+      userSnap,
+      req.uid,
+      req.applicantName,
+      req.country || null,
+      { role: "user", developerIdCode: null }
+    );
     await batch.commit();
 
     await dispatchDeveloperEmailNotification({

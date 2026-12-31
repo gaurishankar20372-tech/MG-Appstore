@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Flag,
   MessageSquare,
+  Play,
   Share2,
   Shield,
   ShieldAlert,
@@ -17,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
+import { useInstalledApps } from "../context/InstalledAppsContext";
 import {
   getAppReviews,
   submitAppReport,
@@ -28,9 +30,14 @@ import {
   type AppReview,
   type StoreApp,
 } from "../types/store";
-import { formatApkSize, formatCompactDownloads } from "../utils/appVisuals";
+import {
+  formatBuildSize,
+  formatCompactDownloads,
+  getStoreItemLabel,
+} from "../utils/appVisuals";
 import { isRealApkDownloadUrl, isSafeHttpUrl } from "../utils/mediaProcessor";
 import AppIcon from "./AppIcon";
+import InstalledAppLauncherModal from "./InstalledAppLauncherModal";
 
 interface AppDetailModalProps {
   app: StoreApp;
@@ -42,6 +49,7 @@ interface AppDetailModalProps {
   onAppUpdated?: (updatedApp: StoreApp) => void;
   onNotify?: (message: string, tone?: "success" | "error" | "info") => void;
   onRequireAuth?: () => void;
+  onOpenLibrary?: () => void;
 }
 
 const STAR_LABELS: Record<number, string> = {
@@ -131,9 +139,13 @@ export default function AppDetailModal({
   onAppUpdated,
   onNotify,
   onRequireAuth,
+  onOpenLibrary,
 }: AppDetailModalProps) {
   const { user } = useAuth();
+  const { isInstalled, uninstallApp } = useInstalledApps();
   const [expandedShot, setExpandedShot] = useState<string | null>(null);
+  const [launcherOpen, setLauncherOpen] = useState(false);
+  const [uninstalling, setUninstalling] = useState(false);
   const [reviews, setReviews] = useState<AppReview[]>([]);
   const [reviewsLoading, setReviewsLoading] = useState(true);
   const [reviewsError, setReviewsError] = useState("");
@@ -147,6 +159,9 @@ export default function AppDetailModal({
   const [submittingReport, setSubmittingReport] = useState(false);
 
   const canDownload = isRealApkDownloadUrl(app.apkUrl);
+  const alreadyInstalled = isInstalled(app.id);
+  const itemLabelEn = getStoreItemLabel(app.category, "en");
+  const itemLabelHi = getStoreItemLabel(app.category, "hi");
   const safePrivacyUrl =
     app.privacyPolicyUrl && isSafeHttpUrl(app.privacyPolicyUrl)
       ? app.privacyPolicyUrl
@@ -184,8 +199,13 @@ export default function AppDetailModal({
   }, [app.id, user]);
 
   useEffect(() => {
+    setLauncherOpen(false);
+  }, [app.id]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (launcherOpen) return;
       if (expandedShot) {
         setExpandedShot(null);
       } else {
@@ -194,7 +214,7 @@ export default function AppDetailModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [expandedShot, onClose]);
+  }, [expandedShot, launcherOpen, onClose]);
 
   const ownReview = user
     ? reviews.find((r) => r.userId === user.uid) || null
@@ -330,7 +350,7 @@ export default function AppDetailModal({
                 <span aria-hidden="true">·</span>
                 <span className="inline-flex items-center gap-1 text-emerald-400">
                   <ShieldCheck size={13} />
-                  Verified APK
+                  Verified {itemLabelEn}
                 </span>
               </div>
             </div>
@@ -376,9 +396,11 @@ export default function AppDetailModal({
 
           <div className="px-2 pt-2 sm:pt-0">
             <div className="text-sm font-bold text-white font-mono tabular-nums">
-              {formatApkSize(app.apkSizeBytes)}
+              {formatBuildSize(app.apkSizeBytes)}
             </div>
-            <p className="text-[11px] text-[#8fa4c7] mt-0.5">APK Size</p>
+            <p className="text-[11px] text-[#8fa4c7] mt-0.5">
+              {itemLabelEn} Size
+            </p>
           </div>
         </div>
 
@@ -454,21 +476,48 @@ export default function AppDetailModal({
 
         <div className="flex flex-col gap-3">
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-            <button
-              type="button"
-              disabled={!canDownload || downloadingId === app.id}
-              onClick={() => onDownload(app)}
-              className="flex-1 inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold transition-colors whitespace-nowrap"
-            >
-              <Download size={17} />
-              {downloadingId === app.id
-                ? "Preparing APK..."
-                : canDownload
-                  ? "Install / Download Real APK"
-                  : "APK Re-upload Required"}
-            </button>
+            {alreadyInstalled ? (
+              <div className="flex-1 flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center justify-center gap-1.5 px-4 py-3 rounded-xl bg-[#123d32]/70 border border-emerald-500/50 text-emerald-300 text-xs sm:text-sm font-bold whitespace-nowrap">
+                  <CheckCircle2 size={16} />
+                  Installed
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLauncherOpen(true)}
+                  className="flex-1 inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold transition-colors whitespace-nowrap"
+                >
+                  <Play size={17} />
+                  Open {itemLabelEn}
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={!canDownload || downloadingId === app.id}
+                onClick={() => onDownload(app)}
+                className="flex-1 inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold transition-colors whitespace-nowrap"
+              >
+                <Download size={17} />
+                {downloadingId === app.id
+                  ? `Installing ${itemLabelEn}...`
+                  : canDownload
+                    ? `Install ${itemLabelEn}`
+                    : "Installer Unavailable"}
+              </button>
+            )}
 
             <div className="flex items-center gap-2 shrink-0">
+              {alreadyInstalled && onOpenLibrary && (
+                <button
+                  type="button"
+                  onClick={onOpenLibrary}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-3 rounded-xl bg-[#172136] hover:bg-[#1e2b45] border border-[#2a3957] text-[#e2e8f0] text-xs font-bold transition-colors whitespace-nowrap"
+                >
+                  My Library (Uninstall)
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => void handleShareApp()}
@@ -488,9 +537,28 @@ export default function AppDetailModal({
               </button>
             </div>
           </div>
-          {!canDownload && (
+
+          {alreadyInstalled && (
+            <p className="text-xs text-emerald-300">
+              यह {itemLabelHi} आपके होम विंडो पर इंस्टॉल है। इसे दोबारा इंस्टॉल नहीं किया जा सकता—दोबारा इंस्टॉल करने के लिए पहले{" "}
+              {onOpenLibrary ? (
+                <button
+                  type="button"
+                  onClick={onOpenLibrary}
+                  className="underline font-bold text-white hover:text-emerald-200"
+                >
+                  My Library
+                </button>
+              ) : (
+                <strong className="font-bold text-white">My Library</strong>
+              )}{" "}
+              से अनइन्स्टॉल (Uninstall) करें।
+            </p>
+          )}
+
+          {!alreadyInstalled && !canDownload && (
             <p className="text-xs text-amber-300">
-              इस पुराने/लंबित ऐप की असली .apk फ़ाइल अभी होस्ट नहीं है — डेवलपर द्वारा असली APK अपलोड करते ही डाउनलोड सक्रिय हो जाएगा।
+              इस {itemLabelHi} की इंस्टॉलर फ़ाइल अभी होस्ट नहीं है — डेवलपर द्वारा नया बिल्ड अपलोड करते ही इंस्टॉल सक्रिय हो जाएगा।
             </p>
           )}
 
@@ -502,7 +570,7 @@ export default function AppDetailModal({
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-white flex items-center gap-1.5">
                   <Flag size={14} className="text-rose-400" />
-                  इस ऐप की सुरक्षा या नीति रिपोर्ट करें
+                  इस {itemLabelHi} की सुरक्षा या नीति रिपोर्ट करें
                 </span>
                 <button
                   type="button"
@@ -520,9 +588,15 @@ export default function AppDetailModal({
                 }
                 className="w-full px-3 py-2 rounded-xl bg-[#111827] border border-[#23314b] text-xs text-white focus:border-[#3b82f6] focus:outline-none"
               >
-                <option value="broken_apk">APK डाउनलोड / इंस्टॉल नहीं हो रहा</option>
-                <option value="malware">संदिग्ध या हानिकारक ऐप (Malware)</option>
-                <option value="fake_listing">नकली या भ्रामक जानकारी (Fake Listing)</option>
+                <option value="broken_apk">
+                  {itemLabelHi} डाउनलोड / इंस्टॉल नहीं हो रहा
+                </option>
+                <option value="malware">
+                  संदिग्ध या हानिकारक {itemLabelHi} (Malware)
+                </option>
+                <option value="fake_listing">
+                  नकली या भ्रामक जानकारी (Fake Listing)
+                </option>
                 <option value="privacy_issue">प्राइवेसी या डेटा सुरक्षा उल्लंघन</option>
                 <option value="inappropriate">अनुचित सामग्री (Inappropriate)</option>
               </select>
@@ -591,7 +665,7 @@ export default function AppDetailModal({
         )}
 
         <div className="space-y-2.5">
-          <h3 className="text-sm font-bold text-white">About this app</h3>
+          <h3 className="text-sm font-bold text-white">About this {itemLabelEn}</h3>
           <p className="text-sm text-[#cbd5e1] leading-relaxed">
             {app.description}
           </p>
@@ -599,16 +673,14 @@ export default function AppDetailModal({
 
         <div className="rounded-xl bg-[#0d1424] border border-[#23314b] p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <div>
-            <span className="text-[#7e91b2]">Package Identifier</span>
-            <p className="mt-1 font-mono text-[#e2e8f0] break-all">
-              {app.packageName}
-            </p>
+            <span className="text-[#7e91b2]">Category</span>
+            <p className="mt-1 font-medium text-[#e2e8f0]">{app.category}</p>
           </div>
           <div>
-            <span className="text-[#7e91b2]">Release Package</span>
-            <p className="mt-1 font-mono text-[#e2e8f0] truncate flex items-center gap-1.5">
+            <span className="text-[#7e91b2]">{itemLabelEn} Status</span>
+            <p className="mt-1 font-medium text-[#e2e8f0] flex items-center gap-1.5">
               <CheckCircle2 size={13} className="text-emerald-400 shrink-0" />
-              {app.apkFileName || `${app.packageName}.apk`}
+              Verified {itemLabelEn} · v{app.version}
             </p>
           </div>
           {safePrivacyUrl && (
@@ -851,6 +923,45 @@ export default function AppDetailModal({
             className="max-h-[85vh] max-w-full rounded-xl border border-white/15 object-contain"
           />
         </div>
+      )}
+
+      {launcherOpen && (
+        <InstalledAppLauncherModal
+          appId={app.id}
+          appName={app.name}
+          appCategory={app.category}
+          appVersion={app.version}
+          iconUrl={app.iconUrl}
+          packageName={app.packageName}
+          uninstalling={uninstalling}
+          onClose={() => setLauncherOpen(false)}
+          onOpenLibrary={
+            onOpenLibrary
+              ? () => {
+                  setLauncherOpen(false);
+                  onOpenLibrary();
+                }
+              : undefined
+          }
+          onUninstall={async () => {
+            setUninstalling(true);
+            try {
+              await uninstallApp(app.id);
+              setLauncherOpen(false);
+              onNotify?.(
+                `${app.name} ${itemLabelHi} अनइंस्टॉल कर दिया गया।`,
+                "info"
+              );
+            } catch (err) {
+              onNotify?.(
+                err instanceof Error ? err.message : "Uninstall पूरा नहीं हो पाया।",
+                "error"
+              );
+            } finally {
+              setUninstalling(false);
+            }
+          }}
+        />
       )}
     </div>
   );

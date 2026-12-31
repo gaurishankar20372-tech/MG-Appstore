@@ -20,6 +20,7 @@ import { getApprovedApps } from "../services/firestoreService";
 import type { StoreApp } from "../types/store";
 
 interface CategoriesPageProps {
+  liveApps?: StoreApp[];
   onSelectCategory: (category: string) => void;
 }
 
@@ -66,16 +67,21 @@ const ALL_CATEGORIES: CategoryItem[] = [
   { name: "Shopping", subtitle: "शॉपिंग और डील्स", icon: ShoppingBag, accent: "" },
 ];
 
-export default function CategoriesPage({ onSelectCategory }: CategoriesPageProps) {
-  const [liveApps, setLiveApps] = useState<StoreApp[]>([]);
-  const [loading, setLoading] = useState(true);
+export default function CategoriesPage({
+  liveApps: parentLiveApps,
+  onSelectCategory,
+}: CategoriesPageProps) {
+  const [fetchedApps, setFetchedApps] = useState<StoreApp[]>(
+    parentLiveApps ?? []
+  );
+  const [loading, setLoading] = useState(!parentLiveApps);
 
   useEffect(() => {
     let active = true;
     async function load() {
       try {
         const list = await getApprovedApps();
-        if (active) setLiveApps(list);
+        if (active) setFetchedApps(list);
       } catch {
         // Fallback smoothly
       } finally {
@@ -88,7 +94,7 @@ export default function CategoriesPage({ onSelectCategory }: CategoriesPageProps
     };
   }, []);
 
-  const apps = liveApps;
+  const apps = fetchedApps.length > 0 || !parentLiveApps ? fetchedApps : parentLiveApps;
 
   const counts = useMemo(() => {
     const map: Record<string, number> = {};

@@ -19,8 +19,10 @@ import {
   FileSearch,
   ImagePlus,
   Link2,
+  LogIn,
   Mail,
   Package,
+  Play,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -36,6 +38,7 @@ import {
 } from "lucide-react";
 import AppIcon from "../components/AppIcon";
 import { useAuth } from "../context/AuthContext";
+import { useInstalledApps } from "../context/InstalledAppsContext";
 import {
   deleteStoreApp,
   getDeveloperAppById,
@@ -55,26 +58,40 @@ import {
   type InternetMode,
   type StoreApp,
 } from "../types/store";
-import { analyzeApkFile, type ApkScanReport } from "../utils/apkScanner";
-import { formatApkSize, formatCompactDownloads } from "../utils/appVisuals";
+import {
+  analyzeApkFile,
+  validateRealPackageName,
+  type ApkScanReport,
+} from "../utils/apkScanner";
+import {
+  formatBuildSize,
+  formatCompactDownloads,
+  getStoreItemLabel,
+} from "../utils/appVisuals";
 import {
   compressAppIconFile,
   compressScreenshotFile,
   isRealApkDownloadUrl,
   isSafeHttpUrl,
   isSafeImageRef,
+  isSafePublicHttpsUrl,
 } from "../utils/mediaProcessor";
 
 interface DeveloperPageProps {
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
   onOpenLegal?: (mode: "terms" | "privacy") => void;
+  onRefreshStore?: () => Promise<void>;
+  onSwitchAccount?: () => void;
 }
 
 export default function DeveloperPage({
   onNotify,
   onOpenLegal,
+  onRefreshStore,
+  onSwitchAccount,
 }: DeveloperPageProps) {
   const { user, authReady, refreshUser } = useAuth();
+  const { purgeAppLocally } = useInstalledApps();
   const [dashboard, setDashboard] = useState<DeveloperDashboardData | null>(null);
   const [devRequest, setDevRequest] = useState<DeveloperRequest | null>(null);
   const [selectedApp, setSelectedApp] = useState<StoreApp | null>(null);
@@ -122,6 +139,7 @@ export default function DeveloperPage({
     dataSafetyNote: "",
     whatsNew: "",
     externalApkUrl: "",
+    testPlayUrl: "",
   });
   const [processingMedia, setProcessingMedia] = useState(false);
   const [screenshotUrlInput, setScreenshotUrlInput] = useState("");
@@ -142,11 +160,19 @@ export default function DeveloperPage({
     dataSafetyNote: "",
     whatsNew: "",
     externalApkUrl: "",
+    testPlayUrl: "",
   });
   const [deleteTargetApp, setDeleteTargetApp] = useState<StoreApp | null>(null);
   const [deletingApp, setDeletingApp] = useState(false);
 
   const isStudioMember = user?.role === "developer" || user?.role === "admin";
+  const formItemLabelHi = getStoreItemLabel(form.category, "hi");
+  const formItemLabelEn = getStoreItemLabel(form.category, "en");
+  const livePackageCheck = form.packageName.trim()
+    ? validateRealPackageName(form.packageName, {
+        detectedPackageName: stagedApk?.report.detectedPackageName,
+      })
+    : null;
 
   const signedInEmail = (user?.email || "").trim().toLowerCase();
   const enteredDevEmail = reqForm.email.trim().toLowerCase();
@@ -288,21 +314,58 @@ export default function DeveloperPage({
     setScanningApk(true);
     setError("");
     setMessage("");
+    const enteredPkgBeforeAutoFill = form.packageName.trim();
     try {
       const report = await analyzeApkFile(file);
       setStagedApk({ file, report });
-      if (report.detectedInternetPermission === true) {
-        setForm((p) => ({ ...p, internetMode: "online_required" }));
-      } else if (report.detectedInternetPermission === false) {
-        setForm((p) => ({ ...p, internetMode: "offline_capable" }));
-      }
+      setForm((p) => {
+        const nextInternetMode =
+          report.detectedInternetPermission === true
+            ? "online_required"
+            : report.detectedInternetPermission === false
+              ? "offline_capable"
+              : p.internetMode;
+        const autoFilledPkg =
+          !p.packageName.trim() && report.detectedPackageName
+            ? report.detectedPackageName.toLowerCase()
+            : p.packageName;
+        return {
+          ...p,
+          internetMode: nextInternetMode,
+          packageName: autoFilledPkg,
+        };
+      });
+
       if (report.scanStatus === "blocked") {
         setError(report.scanSummary);
-        onNotify("सुरक्षा जाँच में संदिग्ध/हानिकारक फाइलें मिलीं — APK ब्लॉक की गई।", "error");
+        onNotify(
+          `सुरक्षा जाँच में संदिग्ध/हानिकारक फाइलें मिलीं — ${formItemLabelHi} पैकेज ब्लॉक किया गया।`,
+          "error"
+        );
+      } else if (!report.hasValidManifest || !report.hasDexCode) {
+        const msg =
+          "यह असली Android ऐप या गेम बिल्ड नहीं है — मान्य AndroidManifest.xml और compiled कोड ज़रूरी है।";
+        setError(msg);
+        onNotify(msg, "error");
+      } else if (
+        enteredPkgBeforeAutoFill &&
+        report.detectedPackageName &&
+        enteredPkgBeforeAutoFill.toLowerCase() !==
+          report.detectedPackageName.trim().toLowerCase()
+      ) {
+        const mismatchMsg = `Package Name मेल नहीं खा रहा: आपने '${enteredPkgBeforeAutoFill}' डाला है, जबकि अपलोड फ़ाइल का असली Package Name '${report.detectedPackageName.trim().toLowerCase()}' है।`;
+        setError(mismatchMsg);
+        onNotify(mismatchMsg, "error");
       } else if (report.scanStatus === "warnings") {
-        onNotify("APK स्कैन में कुछ चेतावनियाँ मिली हैं — कृपया रिपोर्ट देखें।", "info");
+        onNotify(
+          `${formItemLabelHi} सुरक्षा स्कैन में कुछ चेतावनियाँ मिली हैं — कृपया रिपोर्ट देखें।`,
+          "info"
+        );
       } else {
-        onNotify(`APK सुरक्षा जाँच सफल (${report.scanScore}/100)।`, "success");
+        onNotify(
+          `${formItemLabelHi} सुरक्षा जाँच सफल (${report.scanScore}/100)।`,
+          "success"
+        );
       }
     } finally {
       setScanningApk(false);
@@ -343,6 +406,7 @@ export default function DeveloperPage({
           details.apkUrl && details.apkUrl.startsWith("https://")
             ? details.apkUrl
             : "",
+        testPlayUrl: details.testPlayUrl || "",
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : "जानकारी लोड नहीं हुई।");
@@ -431,16 +495,47 @@ export default function DeveloperPage({
     if (!user) return;
 
     if (!form.iconUrl.trim()) {
-      setError("कृपया अपने ऐप का आइकॉन अपलोड करें या उसका इमेज लिंक जोड़ें।");
+      setError(`कृपया अपने ${formItemLabelHi} का आइकॉन अपलोड करें या उसका इमेज लिंक जोड़ें।`);
       return;
     }
+
+    const pkgValidation = validateRealPackageName(form.packageName, {
+      detectedPackageName: stagedApk?.report.detectedPackageName,
+    });
+    if (!pkgValidation.valid) {
+      setError(pkgValidation.message);
+      onNotify(pkgValidation.message, "error");
+      return;
+    }
+
     if (!isSafeHttpUrl(form.privacyPolicyUrl)) {
       setError("कृपया मान्य Privacy Policy लिंक (https:// से शुरू) दर्ज करें।");
       return;
     }
+    if (
+      form.testPlayUrl.trim() &&
+      !isSafePublicHttpsUrl(
+        form.testPlayUrl,
+        VALIDATION_LIMITS.TEST_PLAY_URL_MAX
+      )
+    ) {
+      setError(
+        "कृपया Admin Play / Test Link के लिए मान्य सार्वजनिक https:// लिंक दर्ज करें।"
+      );
+      return;
+    }
     if (stagedApk && stagedApk.report.scanStatus === "blocked") {
       setError(
-        "इस APK में हानिकारक/संदिग्ध फाइलें मिली हैं। कृपया साफ APK चुनें।"
+        `इस ${formItemLabelHi} पैकेज में हानिकारक/संदिग्ध फाइलें मिली हैं। कृपया साफ बिल्ड चुनें।`
+      );
+      return;
+    }
+    if (
+      stagedApk &&
+      (!stagedApk.report.hasValidManifest || !stagedApk.report.hasDexCode)
+    ) {
+      setError(
+        `अमान्य ${formItemLabelHi} पैकेज: केवल असली Android बिल्ड ही अप्रूवल के लिए सबमिट किया जा सकता है।`
       );
       return;
     }
@@ -478,10 +573,11 @@ export default function DeveloperPage({
         dataSafetyNote: "",
         whatsNew: "",
         externalApkUrl: "",
+        testPlayUrl: "",
       });
       setScreenshotUrlInput("");
       setStagedApk(null);
-      await loadWorkspace();
+      await Promise.all([loadWorkspace(), onRefreshStore?.()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "ऐप Submit नहीं हो पाया।");
     } finally {
@@ -586,7 +682,7 @@ export default function DeveloperPage({
       if (res.updatedApp) {
         setSelectedApp(res.updatedApp);
       }
-      await loadWorkspace();
+      await Promise.all([loadWorkspace(), onRefreshStore?.()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "ऐप अपडेट नहीं हो सका।");
     } finally {
@@ -602,12 +698,13 @@ export default function DeveloperPage({
     setMessage("");
     try {
       const res = await deleteStoreApp(target.id);
+      purgeAppLocally(target.id);
       setDeleteTargetApp(null);
       setSelectedApp(null);
       setEditMode(false);
       setMessage(res.message);
       onNotify(res.message, "info");
-      await loadWorkspace();
+      await Promise.all([loadWorkspace(), onRefreshStore?.()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "ऐप हटाया नहीं जा सका।");
     } finally {
@@ -638,13 +735,15 @@ export default function DeveloperPage({
       }
       setMessage(res.message);
       onNotify(res.message, "success");
-      await loadWorkspace();
+      await Promise.all([loadWorkspace(), onRefreshStore?.()]);
       if (selectedApp?.id === appId && user) {
         const refreshed = await getDeveloperAppById(appId, user);
         setSelectedApp(refreshed);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "APK अपलोड नहीं हो पाई।");
+      setError(
+        err instanceof Error ? err.message : "इंस्टॉलर पैकेज अपलोड नहीं हो पाया।"
+      );
     } finally {
       setUploadingId(null);
       setUploadProgress(null);
@@ -670,11 +769,11 @@ export default function DeveloperPage({
       }
       setMessage(res.message);
       onNotify(res.message, "success");
-      await loadWorkspace();
+      await Promise.all([loadWorkspace(), onRefreshStore?.()]);
       const refreshed = await getDeveloperAppById(selectedApp.id, user);
       setSelectedApp(refreshed);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "APK लिंक सेव नहीं हुआ।");
+      setError(err instanceof Error ? err.message : "पैकेज लिंक सेव नहीं हुआ।");
     } finally {
       setSavingExternalUrl(false);
     }
@@ -687,6 +786,30 @@ export default function DeveloperPage({
         <h3 className="text-base font-bold text-white">
           Developer Portal लोड हो रहा है...
         </h3>
+      </section>
+    );
+  }
+
+  if (!user) {
+    return (
+      <section className="max-w-2xl rounded-2xl bg-[#111827] border border-[#23314b] p-8 text-center space-y-4">
+        <div className="w-12 h-12 mx-auto rounded-xl bg-[#2563eb]/15 text-[#60a5fa] grid place-items-center">
+          <LogIn size={24} />
+        </div>
+        <h2 className="text-xl font-bold text-white">Developer Account Login</h2>
+        <p className="text-sm text-[#94a3b8]">
+          Developer Studio खोलने, नया डेवलपर अकाउंट बनाने या अपने पुराने Developer ID खाते में प्रवेश करने के लिए लॉगिन करें।
+        </p>
+        {onSwitchAccount && (
+          <button
+            type="button"
+            onClick={() => onSwitchAccount()}
+            className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-sm font-bold transition-colors"
+          >
+            <LogIn size={16} />
+            Login / Sign In
+          </button>
+        )}
       </section>
     );
   }
@@ -709,6 +832,17 @@ export default function DeveloperPage({
               </p>
             </div>
           </div>
+
+          {onSwitchAccount && (
+            <button
+              type="button"
+              onClick={() => onSwitchAccount()}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#172136] hover:bg-[#1e2b45] border border-[#23314b] text-xs font-bold text-[#60a5fa] whitespace-nowrap shrink-0"
+            >
+              <LogIn size={14} />
+              Login Another Account
+            </button>
+          )}
         </div>
 
         {(message || error) && (
@@ -1069,7 +1203,7 @@ export default function DeveloperPage({
                 >
                   Privacy Policy &amp; Rules
                 </button>{" "}
-                को स्वीकार करता/करती हूँ और पुष्टि करता हूँ कि मेरे द्वारा अपलोड की जाने वाली सभी APK फाइलें सुरक्षित होंगी और उनमें कोई वायरस, जंक फाइल या हानिकारक स्क्रिप्ट नहीं होगी। *
+                को स्वीकार करता/करती हूँ और पुष्टि करता हूँ कि मेरे द्वारा अपलोड किए जाने वाले सभी ऐप और गेम पैकेज सुरक्षित होंगे और उनमें कोई वायरस, जंक फाइल या हानिकारक स्क्रिप्ट नहीं होगी। *
               </span>
             </label>
 
@@ -1323,8 +1457,27 @@ export default function DeveloperPage({
                           externalApkUrl: e.target.value,
                         }))
                       }
-                      placeholder="Optional Direct HTTPS APK URL"
+                      placeholder="Optional Direct HTTPS Package URL"
                       className="px-3.5 py-2.5 rounded-xl bg-[#111827] border border-[#23314b] text-xs font-mono text-white focus:border-[#3b82f6] focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#94a3b8] mb-1">
+                      Admin Test / Playable Link (वैकल्पिक — https:// डेमो या टेस्ट लिंक ताकि Admin खेलकर/चलाकर जांच सकें)
+                    </label>
+                    <input
+                      type="url"
+                      maxLength={VALIDATION_LIMITS.TEST_PLAY_URL_MAX}
+                      value={editForm.testPlayUrl}
+                      onChange={(e) =>
+                        setEditForm((p) => ({
+                          ...p,
+                          testPlayUrl: e.target.value,
+                        }))
+                      }
+                      placeholder="https://yourgame-demo.web.app या live test URL (वैकल्पिक)"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-[#111827] border border-[#23314b] text-xs font-mono text-white placeholder-[#7e91b2] focus:border-[#3b82f6] focus:outline-none"
                     />
                   </div>
 
@@ -1525,16 +1678,20 @@ export default function DeveloperPage({
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-xs font-semibold text-[#60a5fa]">Attached APK</dt>
+                    <dt className="text-xs font-semibold text-[#60a5fa]">
+                      Attached {getStoreItemLabel(selectedApp.category, "en")} Build
+                    </dt>
                     <dd className="mt-1 font-mono text-xs text-white truncate">
                       {selectedApp.apkFileName || "Not uploaded yet"}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-xs font-semibold text-[#60a5fa]">APK Size</dt>
+                    <dt className="text-xs font-semibold text-[#60a5fa]">
+                      {getStoreItemLabel(selectedApp.category, "en")} Size
+                    </dt>
                     <dd className="mt-1 font-mono tabular-nums text-xs text-white">
                       {selectedApp.apkSizeBytes
-                        ? formatApkSize(selectedApp.apkSizeBytes)
+                        ? formatBuildSize(selectedApp.apkSizeBytes)
                         : "—"}
                     </dd>
                   </div>
@@ -1550,6 +1707,24 @@ export default function DeveloperPage({
                         >
                           <ExternalLink size={12} className="shrink-0" />
                           {selectedApp.privacyPolicyUrl}
+                        </a>
+                      </dd>
+                    </div>
+                  )}
+                  {selectedApp.testPlayUrl && (
+                    <div className="sm:col-span-2">
+                      <dt className="text-xs font-semibold text-[#60a5fa]">
+                        Admin Test / Play Link
+                      </dt>
+                      <dd className="mt-1">
+                        <a
+                          href={selectedApp.testPlayUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 text-xs font-mono text-amber-300 hover:underline break-all"
+                        >
+                          <Play size={12} className="shrink-0" />
+                          {selectedApp.testPlayUrl}
                         </a>
                       </dd>
                     </div>
@@ -1581,7 +1756,7 @@ export default function DeveloperPage({
                 <div className="flex items-center justify-between gap-3">
                   <span className="inline-flex items-center gap-2 text-xs font-bold text-white">
                     <FileSearch size={15} className="text-[#60a5fa]" />
-                    APK Security &amp; Junk Analysis
+                    {getStoreItemLabel(selectedApp.category, "en")} Security &amp; Junk Analysis
                   </span>
                   <span
                     className={`text-xs font-mono font-bold uppercase ${
@@ -1602,7 +1777,7 @@ export default function DeveloperPage({
                 </div>
                 <p className="text-xs text-[#cbd5e1]">
                   {selectedApp.scanSummary ||
-                    "APK अपलोड करने पर स्वतः जंक और हानिकारक फाइल की जाँच होगी।"}
+                    `${getStoreItemLabel(selectedApp.category, "hi")} पैकेज अपलोड करने पर स्वतः जंक और हानिकारक फाइल की जाँच होगी।`}
                 </p>
                 {typeof selectedApp.junkFilesCount === "number" && (
                   <p className="text-[11px] text-[#94a3b8] font-mono tabular-nums">
@@ -1619,7 +1794,7 @@ export default function DeveloperPage({
                 <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-600/50 text-xs text-amber-200 flex items-start gap-2.5">
                   <AlertTriangle size={16} className="text-amber-400 shrink-0 mt-0.5" />
                   <span>
-                    इस ऐप के लिए अभी असली डाउनलोड करने योग्य <strong>.apk</strong> बाइनरी सर्वर पर मौजूद नहीं है। नीचे से असली <strong>.apk</strong> फ़ाइल अपलोड करें या उसका Direct <strong>https://</strong> डाउनलोड लिंक जोड़ें।
+                    इस {getStoreItemLabel(selectedApp.category, "hi")} के लिए अभी असली इंस्टॉल करने योग्य बिल्ड फ़ाइल सर्वर पर मौजूद नहीं है। नीचे से असली Android फ़ाइल अपलोड करें या उसका Direct <strong>https://</strong> डाउनलोड लिंक जोड़ें।
                   </span>
                 </div>
               )}
@@ -1629,8 +1804,8 @@ export default function DeveloperPage({
                   <label className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-xs font-bold cursor-pointer transition-colors">
                     <Upload size={15} />
                     {uploadingId === selectedApp.id
-                      ? `Uploading APK (${uploadProgress ?? 0}%)...`
-                      : "Scan & Upload Real APK"}
+                      ? `Uploading Build (${uploadProgress ?? 0}%)...`
+                      : `Scan & Upload ${getStoreItemLabel(selectedApp.category, "en")} Build`}
                     <input
                       type="file"
                       accept=".apk,application/vnd.android.package-archive"
@@ -1642,7 +1817,7 @@ export default function DeveloperPage({
                   {isRealApkDownloadUrl(selectedApp.apkUrl) && (
                     <span className="inline-flex items-center gap-1.5 text-xs text-emerald-400 font-semibold">
                       <CheckCircle size={14} />
-                      Real APK Download Ready
+                      Real {getStoreItemLabel(selectedApp.category, "en")} Install Ready
                     </span>
                   )}
                 </div>
@@ -1656,7 +1831,7 @@ export default function DeveloperPage({
                       />
                     </div>
                     <p className="text-[11px] text-[#94a3b8] tabular-nums">
-                      APK बाइनरी सर्वर पर अपलोड हो रही है: {uploadProgress}%
+                      {getStoreItemLabel(selectedApp.category, "hi")} बिल्ड सर्वर पर अपलोड हो रहा है: {uploadProgress}%
                     </p>
                   </div>
                 )}
@@ -1666,7 +1841,7 @@ export default function DeveloperPage({
                   className="p-3.5 rounded-xl bg-[#0a0f1c] border border-[#23314b] space-y-2.5"
                 >
                   <label className="block text-xs font-semibold text-[#cbd5e1]">
-                    या Direct HTTPS APK Download URL जोड़ें (GitHub Releases / Cloud CDN):
+                    या Direct HTTPS Package Download URL जोड़ें (GitHub Releases / Cloud CDN):
                   </label>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <input
@@ -1674,7 +1849,7 @@ export default function DeveloperPage({
                       maxLength={1000}
                       value={externalUrlDraft}
                       onChange={(e) => setExternalUrlDraft(e.target.value)}
-                      placeholder="https://github.com/.../releases/download/v1.0/app-release.apk"
+                      placeholder="https://github.com/yourstudio/app/releases/latest/download/release-build"
                       className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-[#111827] border border-[#23314b] text-xs font-mono text-white placeholder-[#7e91b2] focus:border-[#3b82f6] focus:outline-none"
                     />
                     <button
@@ -1682,7 +1857,7 @@ export default function DeveloperPage({
                       disabled={savingExternalUrl}
                       className="px-4 py-2 rounded-xl bg-[#172136] hover:bg-[#1e2b45] border border-[#2a3957] text-xs font-bold text-white whitespace-nowrap shrink-0 disabled:opacity-50"
                     >
-                      {savingExternalUrl ? "Saving..." : "Save HTTPS APK URL"}
+                      {savingExternalUrl ? "Saving..." : "Save HTTPS Package URL"}
                     </button>
                   </div>
                 </form>
@@ -1946,7 +2121,7 @@ export default function DeveloperPage({
               className="w-full px-4 py-3 rounded-xl bg-[#0a0f1c] border border-[#23314b] text-sm text-white placeholder-[#7e91b2] focus:border-[#3b82f6] focus:outline-none"
             />
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
               <input
                 name="version"
                 placeholder="Version (e.g. 1.0.0) *"
@@ -1959,17 +2134,41 @@ export default function DeveloperPage({
                 className="w-full px-4 py-3 rounded-xl bg-[#0a0f1c] border border-[#23314b] text-sm text-white placeholder-[#7e91b2] focus:border-[#3b82f6] focus:outline-none"
               />
 
-              <input
-                name="packageName"
-                placeholder="Package Name (com.example.app) *"
-                maxLength={VALIDATION_LIMITS.PACKAGE_NAME_MAX}
-                value={form.packageName}
-                onChange={(e) =>
-                  setForm((p) => ({ ...p, packageName: e.target.value }))
-                }
-                required
-                className="w-full px-4 py-3 rounded-xl bg-[#0a0f1c] border border-[#23314b] text-sm font-mono text-white placeholder-[#7e91b2] focus:border-[#3b82f6] focus:outline-none"
-              />
+              <div className="space-y-1.5">
+                <input
+                  name="packageName"
+                  placeholder="Real Package Name (in.yourstudio.myapp) *"
+                  maxLength={VALIDATION_LIMITS.PACKAGE_NAME_MAX}
+                  value={form.packageName}
+                  onChange={(e) =>
+                    setForm((p) => ({
+                      ...p,
+                      packageName: e.target.value.toLowerCase().trim(),
+                    }))
+                  }
+                  required
+                  className={`w-full px-4 py-3 rounded-xl bg-[#0a0f1c] border text-sm font-mono text-white placeholder-[#7e91b2] focus:outline-none ${
+                    livePackageCheck
+                      ? livePackageCheck.valid
+                        ? "border-emerald-500/60 focus:border-emerald-400"
+                        : "border-rose-500/70 focus:border-rose-400"
+                      : "border-[#23314b] focus:border-[#3b82f6]"
+                  }`}
+                />
+                {livePackageCheck ? (
+                  <p
+                    className={`text-[11px] leading-snug ${
+                      livePackageCheck.valid ? "text-emerald-400" : "text-rose-400"
+                    }`}
+                  >
+                    {livePackageCheck.message}
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-[#7e91b2]">
+                    नकली/टेस्ट पैकेज नाम स्वीकार नहीं होगा; पब्लिश से पहले सिस्टम इसकी जांच करेगा।
+                  </p>
+                )}
+              </div>
             </div>
 
             <textarea
@@ -2009,10 +2208,10 @@ export default function DeveloperPage({
               <div>
                 <p className="text-xs font-bold text-white flex items-center gap-1.5">
                   <Wifi size={14} className="text-[#60a5fa]" />
-                  यह ऐप/गेम कैसे चलता है? (Pre-Download जानकारी) *
+                  यह {formItemLabelHi} कैसे चलता है? (Pre-Download जानकारी) *
                 </p>
                 <p className="text-[11px] text-[#94a3b8] mt-0.5">
-                  अगर ऐप ऑफलाइन बना है तो &quot;ऑफलाइन&quot; और ऑनलाइन बना है तो &quot;ऑनलाइन&quot; बताएं (APK स्कैन से भी यह स्वतः पहचाना जाता है) — यूज़र को डाउनलोड से पहले यही जानकारी दिखेगी।
+                  अगर {formItemLabelHi} ऑफलाइन बना है तो &quot;ऑफलाइन&quot; और ऑनलाइन बना है तो &quot;ऑनलाइन&quot; बताएं (पैकेज स्कैन से भी यह स्वतः पहचाना जाता है) — यूज़र को इंस्टॉल से पहले यही जानकारी दिखेगी।
                 </p>
                 <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-3 gap-2">
                   {[
@@ -2188,16 +2387,16 @@ export default function DeveloperPage({
               )}
             </div>
 
-            {/* Integrated APK Security & Real APK Hosting */}
+            {/* Integrated App/Game Security & Real Build Hosting */}
             <div className="p-4 rounded-xl bg-[#0a0f1c] border border-[#23314b] space-y-3">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <p className="text-xs font-bold text-white inline-flex items-center gap-1.5">
                     <FileSearch size={14} className="text-emerald-400" />
-                    Real APK Package &amp; Security Scanner *
+                    Real {formItemLabelEn} Package &amp; Security Scanner *
                   </p>
                   <p className="text-[11px] text-[#94a3b8] mt-0.5">
-                    असली `.apk` फ़ाइल चुनें (सुरक्षा स्कैन + सर्वर होस्टिंग) या नीचे Direct `https://` APK लिंक जोड़ें
+                    असली Android {formItemLabelHi} पैकेज फ़ाइल चुनें (सुरक्षा स्कैन + सर्वर होस्टिंग) या नीचे Direct `https://` लिंक जोड़ें
                   </p>
                 </div>
 
@@ -2206,8 +2405,8 @@ export default function DeveloperPage({
                   {scanningApk
                     ? "Scanning..."
                     : stagedApk
-                      ? "Change APK"
-                      : "Select & Scan APK"}
+                      ? `Change ${formItemLabelEn}`
+                      : `Select & Scan ${formItemLabelEn}`}
                   <input
                     type="file"
                     accept=".apk,application/vnd.android.package-archive"
@@ -2222,7 +2421,7 @@ export default function DeveloperPage({
 
               <div className="pt-2 border-t border-[#1e293b] space-y-1.5">
                 <label className="block text-[11px] font-semibold text-[#94a3b8]">
-                  या Permanent Direct APK Download URL (वैकल्पिक — GitHub Releases / Cloud CDN):
+                  या Permanent Direct {formItemLabelEn} Download URL (वैकल्पिक — GitHub Releases / Cloud CDN):
                 </label>
                 <input
                   type="url"
@@ -2231,13 +2430,33 @@ export default function DeveloperPage({
                   onChange={(e) =>
                     setForm((p) => ({ ...p, externalApkUrl: e.target.value }))
                   }
-                  placeholder="https://github.com/username/app/releases/download/v1.0/app-release.apk"
+                  placeholder="https://github.com/yourstudio/myapp/releases/latest/download/release-build"
                   className="w-full px-3.5 py-2 rounded-xl bg-[#111827] border border-[#23314b] text-xs font-mono text-white placeholder-[#7e91b2] focus:border-[#3b82f6] focus:outline-none"
                 />
                 <p className="text-[11px] text-[#7e91b2]">
                   {form.externalApkUrl.trim()
-                    ? "सबमिट करने पर यूज़र सीधे आपके इस https:// लिंक से APK डाउनलोड करेंगे।"
-                    : "लिंक खाली छोड़ने पर आपकी चुनी हुई .apk बाइनरी सीधे MG AppStore सर्वर पर अपलोड होकर होस्ट होगी।"}
+                    ? `सबमिट करने पर यूज़र सीधे आपके इस https:// लिंक से ${formItemLabelHi} इंस्टॉल करेंगे।`
+                    : `लिंक खाली छोड़ने पर आपकी चुनी हुई ${formItemLabelHi} बिल्ड फ़ाइल सीधे MG AppStore सर्वर पर होस्ट होगी।`}
+                </p>
+              </div>
+
+              <div className="pt-2 border-t border-[#1e293b] space-y-1.5">
+                <label className="flex items-center gap-1.5 text-[11px] font-semibold text-[#cbd5e1]">
+                  <Play size={12} className="text-amber-400 shrink-0" />
+                  Admin Play / Test Link (वैकल्पिक — Web Demo / Test Build https:// URL):
+                </label>
+                <input
+                  type="url"
+                  maxLength={VALIDATION_LIMITS.TEST_PLAY_URL_MAX}
+                  value={form.testPlayUrl}
+                  onChange={(e) =>
+                    setForm((p) => ({ ...p, testPlayUrl: e.target.value }))
+                  }
+                  placeholder="https://yourgame-demo.web.app या live test link (वैकल्पिक)"
+                  className="w-full px-3.5 py-2 rounded-xl bg-[#111827] border border-[#23314b] text-xs font-mono text-white placeholder-[#7e91b2] focus:border-[#3b82f6] focus:outline-none"
+                />
+                <p className="text-[11px] text-[#7e91b2]">
+                  यदि आप यह लिंक देते हैं तो Admin समीक्षा के समय इसे सीधे खेलकर/चलाकर जांच सकेंगे (इसके बिना भी Admin को आपकी अपलोड बिल्ड टेस्ट करने का लिंक मिलेगा)।
                 </p>
               </div>
 
@@ -2250,7 +2469,7 @@ export default function DeveloperPage({
                     />
                   </div>
                   <p className="text-[11px] text-emerald-300 tabular-nums">
-                    असली APK फ़ाइल अपलोड हो रही है: {uploadProgress}%
+                    असली {formItemLabelHi} पैकेज अपलोड हो रहा है: {uploadProgress}%
                   </p>
                 </div>
               )}
@@ -2263,15 +2482,18 @@ export default function DeveloperPage({
                 scanningApk ||
                 processingMedia ||
                 stagedApk?.report.scanStatus === "blocked" ||
+                (stagedApk !== null &&
+                  (!stagedApk.report.hasValidManifest ||
+                    !stagedApk.report.hasDexCode)) ||
                 (!stagedApk && !form.externalApkUrl.trim())
               }
               className="px-6 py-3 rounded-xl bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-50 text-white text-sm font-bold transition-colors"
             >
               {submitting
                 ? uploadProgress !== null
-                  ? `Uploading APK (${uploadProgress}%)...`
+                  ? `Uploading ${formItemLabelEn} (${uploadProgress}%)...`
                   : "Submitting..."
-                : "Submit App for Review"}
+                : `Submit ${formItemLabelEn} for Review`}
             </button>
           </form>
         </div>
@@ -2458,8 +2680,8 @@ export default function DeveloperPage({
                         }`}
                       >
                         {isRealApkDownloadUrl(app.apkUrl)
-                          ? "Real APK Hosted"
-                          : "APK Re-upload Needed"}
+                          ? "Real Build Hosted"
+                          : "Build Upload Needed"}
                       </span>
                     </div>
                     {app.status === "rejected" && app.rejectionReason && (
@@ -2484,7 +2706,7 @@ export default function DeveloperPage({
                     <Upload size={14} />
                     {uploadingId === app.id
                       ? `Uploading (${uploadProgress ?? 0}%)`
-                      : "Scan & Upload APK"}
+                      : `Scan & Upload ${getStoreItemLabel(app.category, "en")}`}
                     <input
                       type="file"
                       accept=".apk,application/vnd.android.package-archive"

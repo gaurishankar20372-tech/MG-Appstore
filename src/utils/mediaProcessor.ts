@@ -24,9 +24,9 @@ export function isSafeImageRef(value: string, maxLen: number): boolean {
 const SERVER_APK_PATH_RE =
   /^\/api\/apks\/[a-zA-Z0-9-]{8,64}\/[a-zA-Z0-9._-]{1,140}\.apk$/i;
 
-export function isSafeExternalApkUrl(value: string): boolean {
+export function isSafePublicHttpsUrl(value: string, maxLen = 1000): boolean {
   const trimmed = value.trim();
-  if (trimmed.length < 12 || trimmed.length > 1000 || /\s/.test(trimmed)) {
+  if (trimmed.length < 12 || trimmed.length > maxLen || /\s/.test(trimmed)) {
     return false;
   }
   try {
@@ -47,6 +47,10 @@ export function isSafeExternalApkUrl(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function isSafeExternalApkUrl(value: string): boolean {
+  return isSafePublicHttpsUrl(value, 1000);
 }
 
 export function isRealApkDownloadUrl(

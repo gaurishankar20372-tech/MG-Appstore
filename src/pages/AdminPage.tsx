@@ -5,11 +5,16 @@ import {
   CheckCircle,
   ChevronRight,
   Clock,
+  Copy,
+  Download,
   ExternalLink,
+  Eye,
   FileSearch,
   Flag,
+  Link2,
   Mail,
   Package,
+  Play,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -17,11 +22,14 @@ import {
   Trash2,
   UserPlus,
   Users,
+  Wifi,
+  WifiOff,
   X,
   XCircle,
 } from "lucide-react";
 import AppIcon from "../components/AppIcon";
 import { useAuth } from "../context/AuthContext";
+import { useInstalledApps } from "../context/InstalledAppsContext";
 import {
   approveApp,
   approveDeveloperRequest,
@@ -30,6 +38,8 @@ import {
   getAllAppsForAdmin,
   getAllDeveloperRequests,
   getAllManagedUsers,
+  getDeveloperAppById,
+  getSafeApkDownloadFilename,
   promoteUserToDeveloper,
   rejectApp,
   rejectDeveloperRequest,
@@ -43,10 +53,14 @@ import {
   type StoreApp,
   type User,
 } from "../types/store";
-import { isRealApkDownloadUrl } from "../utils/mediaProcessor";
+import { formatBuildSize, getStoreItemLabel } from "../utils/appVisuals";
+import { isRealApkDownloadUrl, isSafeHttpUrl } from "../utils/mediaProcessor";
 
 interface AdminPageProps {
+  initialReviewAppId?: string | null;
+  onClearInitialReviewApp?: () => void;
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
+  onRefreshStore?: () => Promise<void>;
 }
 
 function buildDeveloperApprovalMailto(
@@ -58,13 +72,19 @@ function buildDeveloperApprovalMailto(
     `MG AppStore Developer ID Approved: ${code}`
   );
   const body = encodeURIComponent(
-    `नमस्ते ${name},\n\nMG AppStore पर आपका Developer ID आवेदन स्वीकृत कर दिया गया है।\n\nआपकी आधिकारिक Developer ID: ${code}\nपंजीकृत ईमेल: ${email}\n\nअब आप MG AppStore पर Sign In करके 'Developer' सेक्शन से अपने Android ऐप्स और APK फाइलें सबमिट कर सकते हैं।\n\nधन्यवाद,\nMG AppStore Admin (MG Shankar Tech)`
+    `नमस्ते ${name},\n\nMG AppStore पर आपका Developer ID आवेदन स्वीकृत कर दिया गया है।\n\nआपकी आधिकारिक Developer ID: ${code}\nपंजीकृत ईमेल: ${email}\n\nअब आप MG AppStore पर Sign In करके 'Developer' सेक्शन से अपने Android ऐप्स और गेम्स सबमिट कर सकते हैं।\n\nधन्यवाद,\nMG AppStore Admin (MG Shankar Tech)`
   );
   return `mailto:${encodeURIComponent(email)}?subject=${subject}&body=${body}`;
 }
 
-export default function AdminPage({ onNotify }: AdminPageProps) {
+export default function AdminPage({
+  initialReviewAppId = null,
+  onClearInitialReviewApp,
+  onNotify,
+  onRefreshStore,
+}: AdminPageProps) {
   const { user, authReady } = useAuth();
+  const { purgeAppLocally } = useInstalledApps();
   const [allApps, setAllApps] = useState<StoreApp[]>([]);
   const [reports, setReports] = useState<AppReport[]>([]);
   const [devRequests, setDevRequests] = useState<DeveloperRequest[]>([]);
@@ -75,6 +95,11 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
   const [rejectAppReason, setRejectAppReason] = useState("");
   const [deleteAppCandidate, setDeleteAppCandidate] =
     useState<StoreApp | null>(null);
+  const [testingApp, setTestingApp] = useState<StoreApp | null>(null);
+  const [playSandboxOpen, setPlaySandboxOpen] = useState(false);
+  const [testingExpandedShot, setTestingExpandedShot] = useState<string | null>(
+    null
+  );
   const [rejectDevTarget, setRejectDevTarget] =
     useState<DeveloperRequest | null>(null);
   const [rejectDevReason, setRejectDevReason] = useState("");
@@ -152,6 +177,59 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
   }, [loadAdminData]);
 
   useEffect(() => {
+    if (!testingApp) return;
+    const latest = allApps.find((a) => a.id === testingApp.id) || null;
+    if (!latest) {
+      setTestingApp(null);
+      setPlaySandboxOpen(false);
+      setTestingExpandedShot(null);
+    } else if (latest !== testingApp) {
+      setTestingApp(latest);
+    }
+  }, [allApps, testingApp]);
+
+  useEffect(() => {
+    if (!initialReviewAppId || loading || !user || user.role !== "admin") return;
+    let active = true;
+    const matched = allApps.find((a) => a.id === initialReviewAppId);
+    if (matched) {
+      setTestingApp(matched);
+      setPlaySandboxOpen(Boolean(matched.testPlayUrl));
+      setTestingExpandedShot(null);
+      onClearInitialReviewApp?.();
+      return;
+    }
+
+    getDeveloperAppById(initialReviewAppId, user)
+      .then((found) => {
+        if (!active) return;
+        if (found) {
+          setTestingApp(found);
+          setPlaySandboxOpen(Boolean(found.testPlayUrl));
+          setTestingExpandedShot(null);
+        } else {
+          onNotify("समीक्षा लिंक वाला ऐप उपलब्ध नहीं है।", "info");
+        }
+        onClearInitialReviewApp?.();
+      })
+      .catch(() => {
+        if (!active) return;
+        onClearInitialReviewApp?.();
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [
+    allApps,
+    initialReviewAppId,
+    loading,
+    onClearInitialReviewApp,
+    onNotify,
+    user,
+  ]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (rejectCandidate) {
@@ -162,6 +240,11 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
       } else if (rejectDevTarget) {
         setRejectDevTarget(null);
         setRejectDevReason("");
+      } else if (testingExpandedShot) {
+        setTestingExpandedShot(null);
+      } else if (testingApp) {
+        setTestingApp(null);
+        setPlaySandboxOpen(false);
       } else if (issuedEmailPrompt) {
         setIssuedEmailPrompt(null);
       } else if (devBoxOpen) {
@@ -180,12 +263,37 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
     rejectCandidate,
     deleteAppCandidate,
     rejectDevTarget,
+    testingExpandedShot,
+    testingApp,
     issuedEmailPrompt,
     devBoxOpen,
     accessBoxOpen,
     catalogBoxOpen,
     reportsBoxOpen,
   ]);
+
+  function buildAdminCheckLink(appId: string): string {
+    if (typeof window === "undefined") {
+      return `/?review=${encodeURIComponent(appId)}`;
+    }
+    return `${window.location.origin}/?review=${encodeURIComponent(appId)}`;
+  }
+
+  async function handleCopyCheckLink(app: StoreApp) {
+    const checkUrl = buildAdminCheckLink(app.id);
+    try {
+      await navigator.clipboard.writeText(checkUrl);
+      onNotify(`${app.name} की Admin Check Link कॉपी हो गई!`, "success");
+    } catch {
+      onNotify(`Check Link: ${checkUrl}`, "info");
+    }
+  }
+
+  function openTestingModal(app: StoreApp) {
+    setTestingApp(app);
+    setPlaySandboxOpen(Boolean(app.testPlayUrl));
+    setTestingExpandedShot(null);
+  }
 
   async function handleApproveApp(appId: string) {
     setProcessingId(appId);
@@ -195,7 +303,7 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
       const res = await approveApp(appId);
       setMessage(res.message);
       onNotify(res.message, "success");
-      await loadAdminData();
+      await Promise.all([loadAdminData(), onRefreshStore?.()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "App Approve नहीं हो पाया।");
     } finally {
@@ -216,7 +324,7 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
       const res = await rejectApp(target.id, reason);
       setMessage(res.message);
       onNotify(res.message, "info");
-      await loadAdminData();
+      await Promise.all([loadAdminData(), onRefreshStore?.()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "App Reject नहीं हो पाया।");
     } finally {
@@ -232,10 +340,11 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
     setMessage("");
     setError("");
     try {
-      const res = await deleteStoreApp(target.id);
+      const res = await deleteStoreApp(target.id, { isAdmin: true });
+      purgeAppLocally(target.id);
       setMessage(res.message);
       onNotify(res.message, "info");
-      await loadAdminData();
+      await Promise.all([loadAdminData(), onRefreshStore?.()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "App डिलीट नहीं हो पाया।");
     } finally {
@@ -424,7 +533,7 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
           <div>
             <h2 className="text-lg font-bold text-white">Store Moderation Desk</h2>
             <p className="text-xs sm:text-sm text-[#94a3b8] mt-0.5">
-              Developer ID आवेदन स्वीकृत करें, APK सुरक्षा रिपोर्ट जाँचें और ऐप्स पब्लिश करें
+              Developer ID आवेदन स्वीकृत करें, सुरक्षा रिपोर्ट जाँचें और ऐप्स व गेम्स पब्लिश करें
             </p>
           </div>
         </div>
@@ -822,10 +931,10 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
                           }`}
                         >
                           {app.apkUrl?.startsWith("/api/apks/")
-                            ? "Real APK Hosted"
+                            ? "Real Package Hosted"
                             : isRealApkDownloadUrl(app.apkUrl)
-                              ? "HTTPS Direct APK"
-                              : "No Real APK Attached"}
+                              ? "HTTPS Direct Package"
+                              : "No Real Package Attached"}
                         </span>
                       </div>
                       {app.privacyPolicyUrl && (
@@ -844,7 +953,59 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openTestingModal(app)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-xs font-bold whitespace-nowrap"
+                    >
+                      <Play size={13} />
+                      Play / Check App
+                    </button>
+
+                    {app.testPlayUrl && (
+                      <a
+                        href={app.testPlayUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-300 text-xs font-bold whitespace-nowrap"
+                      >
+                        <ExternalLink size={13} />
+                        Test Link
+                      </a>
+                    )}
+
+                    {isRealApkDownloadUrl(app.apkUrl) && (
+                      <a
+                        href={app.apkUrl!}
+                        download={getSafeApkDownloadFilename(app)}
+                        target={
+                          app.apkUrl!.startsWith("/api/apks/")
+                            ? undefined
+                            : "_blank"
+                        }
+                        rel={
+                          app.apkUrl!.startsWith("/api/apks/")
+                            ? undefined
+                            : "noopener noreferrer"
+                        }
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#172136] hover:bg-[#1e2b45] border border-[#2a3957] text-[#e2e8f0] text-xs font-bold whitespace-nowrap"
+                      >
+                        <Download size={13} className="text-emerald-400" />
+                        Test Build
+                      </a>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyCheckLink(app)}
+                      title="Copy Admin Check Link"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#172136] hover:bg-[#1e2b45] border border-[#23314b] text-[#cbd5e1] text-xs font-semibold whitespace-nowrap"
+                    >
+                      <Link2 size={13} className="text-[#60a5fa]" />
+                      Check Link
+                    </button>
+
                     <button
                       type="button"
                       disabled={processingId === app.id}
@@ -881,7 +1042,7 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
                   </div>
                 )}
 
-                {/* Automated APK Security & Junk Research Summary */}
+                {/* Automated Build Security & Junk Research Summary */}
                 <div className="p-3.5 rounded-xl bg-[#0a0f1c] border border-[#23314b] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2 min-w-0">
                     {app.scanStatus === "passed" ? (
@@ -895,7 +1056,7 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
                     )}
                     <span className="text-[#cbd5e1] truncate">
                       {app.scanSummary ||
-                        "APK स्कैन रिपोर्ट उपलब्ध नहीं (APK अपलोड होना बाकी है)।"}
+                        "सुरक्षा स्कैन रिपोर्ट उपलब्ध नहीं (इंस्टॉलर पैकेज अपलोड होना बाकी है)।"}
                     </span>
                   </div>
                   <div className="font-mono text-[11px] text-[#94a3b8] tabular-nums shrink-0">
@@ -1348,6 +1509,14 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => openTestingModal(app)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-xs font-bold whitespace-nowrap"
+                      >
+                        <Eye size={13} />
+                        Play / Check
+                      </button>
                       {app.status !== "approved" && (
                         <button
                           type="button"
@@ -1567,7 +1736,7 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
               maxLength={VALIDATION_LIMITS.REJECTION_REASON_MAX}
               value={rejectAppReason}
               onChange={(e) => setRejectAppReason(e.target.value)}
-              placeholder="डेवलपर के लिए कारण लिखें (उदा: Privacy Policy लिंक काम नहीं कर रहा / संदिग्ध APK)..."
+              placeholder="डेवलपर के लिए कारण लिखें (उदा: Privacy Policy लिंक काम नहीं कर रहा / संदिग्ध ऐप या गेम)..."
               className="w-full px-3.5 py-2.5 rounded-xl bg-[#0a0f1c] border border-[#23314b] text-sm text-white placeholder-[#7e91b2] focus:border-[#3b82f6] focus:outline-none"
             />
             <div className="flex items-center justify-end gap-3 pt-1">
@@ -1681,6 +1850,342 @@ export default function AdminPage({ onNotify }: AdminPageProps) {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Admin Play & Check Review Modal */}
+      {testingApp && (
+        <div
+          className="fixed inset-0 z-[55] bg-black/80 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-test-app-title"
+          onClick={() => {
+            setTestingApp(null);
+            setPlaySandboxOpen(false);
+            setTestingExpandedShot(null);
+          }}
+        >
+          <div
+            className="w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-2xl bg-[#111827] border border-[#23314b] p-6 space-y-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-center gap-3.5 min-w-0">
+                <AppIcon app={testingApp} size="lg" />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3
+                      id="admin-test-app-title"
+                      className="text-xl font-bold text-white truncate"
+                    >
+                      {testingApp.name}
+                    </h3>
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-mono font-bold uppercase ${
+                        testingApp.status === "approved"
+                          ? "bg-emerald-500/15 text-emerald-300"
+                          : testingApp.status === "rejected"
+                            ? "bg-rose-500/15 text-rose-300"
+                            : "bg-amber-500/15 text-amber-300"
+                      }`}
+                    >
+                      {testingApp.status}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#94a3b8] mt-1 font-mono truncate">
+                    {testingApp.category} ·{" "}
+                    {getStoreItemLabel(testingApp.category, "en")} · v
+                    {testingApp.version} · {testingApp.packageName}
+                  </p>
+                  <p className="text-xs text-[#60a5fa] mt-0.5">
+                    Developer: {testingApp.developerName}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setTestingApp(null);
+                  setPlaySandboxOpen(false);
+                  setTestingExpandedShot(null);
+                }}
+                aria-label="Close Admin Test View"
+                className="p-2 rounded-xl text-[#94a3b8] hover:text-white hover:bg-[#1e293b] shrink-0"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            {/* Play / Test & Direct Check Links Box */}
+            <div className="p-4 rounded-xl bg-[#0a0f1c] border border-[#23314b] space-y-3.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                    <Play size={15} className="text-emerald-400" />
+                    Admin Test, Play &amp; Check Links
+                  </h4>
+                  <p className="text-xs text-[#94a3b8] mt-0.5">
+                    अप्रूवल से पहले खुद खेलकर/चलाकर या अपने डिवाइस में डाउनलोड करके ऐप को जांचें।
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyCheckLink(testingApp)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#172136] hover:bg-[#1e2b45] border border-[#2a3957] text-xs font-semibold text-white whitespace-nowrap shrink-0"
+                >
+                  <Copy size={13} className="text-[#60a5fa]" />
+                  Copy Check Link
+                </button>
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-[#111827] border border-[#1e293b] flex items-center justify-between gap-2 text-[11px] font-mono">
+                <a
+                  href={buildAdminCheckLink(testingApp.id)}
+                  className="text-[#60a5fa] hover:underline truncate"
+                >
+                  {buildAdminCheckLink(testingApp.id)}
+                </a>
+                <span className="text-[#7e91b2] shrink-0">Admin Review URL</span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                {testingApp.testPlayUrl && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setPlaySandboxOpen((v) => !v)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-xs font-bold whitespace-nowrap"
+                    >
+                      <Play size={14} />
+                      {playSandboxOpen
+                        ? "Hide Play Sandbox"
+                        : "Play / Run Inside Preview"}
+                    </button>
+                    <a
+                      href={testingApp.testPlayUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-300 text-xs font-bold whitespace-nowrap"
+                    >
+                      <ExternalLink size={14} />
+                      Open Play / Test Link in New Tab
+                    </a>
+                  </>
+                )}
+
+                {isRealApkDownloadUrl(testingApp.apkUrl) ? (
+                  <a
+                    href={testingApp.apkUrl!}
+                    download={getSafeApkDownloadFilename(testingApp)}
+                    target={
+                      testingApp.apkUrl!.startsWith("/api/apks/")
+                        ? undefined
+                        : "_blank"
+                    }
+                    rel={
+                      testingApp.apkUrl!.startsWith("/api/apks/")
+                        ? undefined
+                        : "noopener noreferrer"
+                    }
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold whitespace-nowrap"
+                  >
+                    <Download size={14} />
+                    Download{" "}
+                    {getStoreItemLabel(testingApp.category, "en")} Build to Check
+                    {testingApp.apkSizeBytes
+                      ? ` (${formatBuildSize(testingApp.apkSizeBytes)})`
+                      : ""}
+                  </a>
+                ) : (
+                  <span className="text-xs text-rose-300">
+                    इस ऐप के साथ अभी कोई डाउनलोड करने योग्य बिल्ड फ़ाइल संलग्न नहीं है।
+                  </span>
+                )}
+              </div>
+
+              {testingApp.testPlayUrl && playSandboxOpen && (
+                <div className="space-y-2 pt-1">
+                  <div className="rounded-xl overflow-hidden border border-[#2a3957] bg-black h-[380px]">
+                    <iframe
+                      title={`${testingApp.name} Admin Test Preview`}
+                      src={testingApp.testPlayUrl}
+                      sandbox="allow-scripts allow-same-origin allow-forms"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full border-0"
+                    />
+                  </div>
+                  <p className="text-[11px] text-[#94a3b8]">
+                    नोट: यदि बाहरी वेबसाइट सुरक्षा नीति (X-Frame-Options) के कारण यहाँ लोड न हो, तो ऊपर{" "}
+                    <strong className="text-white">
+                      Open Play / Test Link in New Tab
+                    </strong>{" "}
+                    पर क्लिक करके सीधे खोलें व खेलकर जांचें।
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* Metadata, Connectivity, Security Scan & Screenshots */}
+            <div className="space-y-4">
+              <div className="p-4 rounded-xl bg-[#0a0f1c] border border-[#23314b] space-y-2">
+                <p className="text-xs font-bold text-[#60a5fa]">Description</p>
+                <p className="text-sm text-[#cbd5e1] leading-relaxed">
+                  {testingApp.description}
+                </p>
+                {testingApp.whatsNew && (
+                  <p className="text-xs text-[#94a3b8] pt-1">
+                    <strong className="text-white">What&apos;s New:</strong>{" "}
+                    {testingApp.whatsNew}
+                  </p>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div className="p-3.5 rounded-xl bg-[#0a0f1c] border border-[#23314b] flex items-center gap-2.5">
+                  {testingApp.internetMode === "offline_capable" ? (
+                    <WifiOff size={16} className="text-emerald-400 shrink-0" />
+                  ) : (
+                    <Wifi size={16} className="text-[#60a5fa] shrink-0" />
+                  )}
+                  <span className="text-[#cbd5e1]">
+                    {testingApp.internetMode === "offline_capable"
+                      ? "Offline Capable (बिना डेटा)"
+                      : testingApp.internetMode === "both"
+                        ? "Online + Offline"
+                        : "Online Required (इंटरनेट ज़रूरी)"}
+                  </span>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-[#0a0f1c] border border-[#23314b] flex items-center gap-2.5">
+                  <ShieldCheck
+                    size={16}
+                    className={
+                      testingApp.scanStatus === "passed"
+                        ? "text-emerald-400 shrink-0"
+                        : testingApp.scanStatus === "blocked"
+                          ? "text-rose-400 shrink-0"
+                          : "text-amber-400 shrink-0"
+                    }
+                  />
+                  <span className="text-[#cbd5e1] font-mono">
+                    Scan: {testingApp.scanStatus || "not_scanned"} (
+                    {typeof testingApp.scanScore === "number"
+                      ? `${testingApp.scanScore}/100`
+                      : "—"}
+                    )
+                  </span>
+                </div>
+              </div>
+
+              {testingApp.privacyPolicyUrl &&
+                isSafeHttpUrl(testingApp.privacyPolicyUrl) && (
+                  <p className="text-xs">
+                    <a
+                      href={testingApp.privacyPolicyUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 font-mono text-emerald-400 hover:underline break-all"
+                    >
+                      <ExternalLink size={12} />
+                      Privacy Policy: {testingApp.privacyPolicyUrl}
+                    </a>
+                  </p>
+                )}
+
+              {testingApp.screenshots.length > 0 && (
+                <div className="space-y-2">
+                  <p className="text-xs font-bold text-white">
+                    Screenshots ({testingApp.screenshots.length})
+                  </p>
+                  <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
+                    {testingApp.screenshots.map((shot, idx) => (
+                      <button
+                        key={`admin-test-shot-${idx}`}
+                        type="button"
+                        onClick={() => setTestingExpandedShot(shot)}
+                        className="shrink-0 rounded-xl overflow-hidden border border-[#23314b] hover:border-[#3b82f6]"
+                      >
+                        <img
+                          src={shot}
+                          alt={`${testingApp.name} screenshot ${idx + 1}`}
+                          referrerPolicy="no-referrer"
+                          className="h-28 w-20 object-cover bg-[#0a0f1c]"
+                        />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="pt-3 border-t border-[#1e293b] flex flex-wrap items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setTestingApp(null);
+                  setPlaySandboxOpen(false);
+                  setTestingExpandedShot(null);
+                }}
+                className="px-4 py-2 rounded-xl bg-[#172136] hover:bg-[#1e2b45] text-xs font-semibold text-[#e2e8f0]"
+              >
+                Close
+              </button>
+              {testingApp.status !== "rejected" && (
+                <button
+                  type="button"
+                  disabled={processingId === testingApp.id}
+                  onClick={() => {
+                    setRejectAppReason(testingApp.rejectionReason || "");
+                    setRejectCandidate(testingApp);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#a83245] hover:bg-[#c43d52] disabled:opacity-50 text-white text-xs font-bold"
+                >
+                  <XCircle size={14} />
+                  {testingApp.status === "approved" ? "Unpublish" : "Reject"}
+                </button>
+              )}
+              {testingApp.status !== "approved" && (
+                <button
+                  type="button"
+                  disabled={processingId === testingApp.id}
+                  onClick={() => void handleApproveApp(testingApp.id)}
+                  className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold"
+                >
+                  <CheckCircle size={14} />
+                  {processingId === testingApp.id
+                    ? "Approving..."
+                    : "Approve & Publish"}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {testingExpandedShot && (
+        <div
+          className="fixed inset-0 z-[70] bg-black/90 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setTestingExpandedShot(null)}
+        >
+          <button
+            type="button"
+            onClick={() => setTestingExpandedShot(null)}
+            aria-label="Close screenshot zoom"
+            className="absolute top-4 right-4 p-2 rounded-xl bg-white/10 text-white hover:bg-white/20"
+          >
+            <X size={20} />
+          </button>
+          <img
+            src={testingExpandedShot}
+            alt="Admin zoomed app screenshot"
+            referrerPolicy="no-referrer"
+            className="max-h-[88vh] max-w-full rounded-xl object-contain"
+            onClick={(e) => e.stopPropagation()}
+          />
         </div>
       )}
     </section>

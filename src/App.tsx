@@ -19,13 +19,16 @@ import LanguagePickerModal from "./components/LanguagePickerModal";
 import OfflineBanner from "./components/OfflineBanner";
 import PWAInstallButton from "./components/PWAInstallButton";
 import { useAuth } from "./context/AuthContext";
+import { useInstalledApps } from "./context/InstalledAppsContext";
 import { useLanguage } from "./context/LanguageContext";
 import {
   getApprovedAppById,
   getApprovedApps,
-  recordAppDownload,
+  getSafeApkDownloadFilename,
 } from "./services/firestoreService";
 import type { AppRoute, StoreApp, StoreStats } from "./types/store";
+import { getStoreItemLabel } from "./utils/appVisuals";
+import { isRealApkDownloadUrl } from "./utils/mediaProcessor";
 import HomePage from "./pages/HomePage";
 import AppsPage from "./pages/AppsPage";
 import CategoriesPage from "./pages/CategoriesPage";
@@ -48,7 +51,7 @@ const PAGE_TITLES: Record<AppRoute, { title: string; subtitle: string }> = {
   },
   apps: {
     title: "Apps & Games",
-    subtitle: "Browse, filter, and install verified APK releases",
+    subtitle: "Browse, filter, and install verified Apps & Games",
   },
   categories: {
     title: "Store Categories",
@@ -56,11 +59,11 @@ const PAGE_TITLES: Record<AppRoute, { title: string; subtitle: string }> = {
   },
   downloads: {
     title: "My App Library",
-    subtitle: "Your personal download and reinstall history",
+    subtitle: "Your installed Apps & Games, download history & uninstall controls",
   },
   developer: {
     title: "Developer Studio",
-    subtitle: "Apply for a Developer ID, scan APKs for safety, and publish apps",
+    subtitle: "Apply for a Developer ID, scan builds for safety, and publish Apps & Games",
   },
   admin: {
     title: "Moderation Desk",
@@ -71,8 +74,8 @@ const PAGE_TITLES: Record<AppRoute, { title: string; subtitle: string }> = {
     subtitle: "Manage your MG AppStore identity and session",
   },
   auth: {
-    title: "Account Sign In",
-    subtitle: "Connect with Google or Email to sync your library",
+    title: "Login / Create Account",
+    subtitle: "Login with Google or Email, or create a new MG AppStore account",
   },
   terms: {
     title: "Terms & Conditions",
@@ -80,7 +83,7 @@ const PAGE_TITLES: Record<AppRoute, { title: string; subtitle: string }> = {
   },
   privacy: {
     title: "Privacy Policy & Rules",
-    subtitle: "MG AppStore · Data Safety, APK Security & Privacy Rules",
+    subtitle: "MG AppStore · Data Safety, App & Game Security & Privacy Rules",
   },
 };
 
@@ -93,7 +96,14 @@ function getInitialRouteFromLocation(): AppRoute {
 }
 
 export default function App() {
-  const { user, isAuthenticated, loading, logout } = useAuth();
+  const { user, authReady, isAuthenticated, loading, logout } = useAuth();
+  const {
+    isInstalled,
+    installApp,
+    pruneMissingApps,
+    lastStartedDownload,
+    clearLastStartedDownload,
+  } = useInstalledApps();
   const { language, languageInfo, pickerOpen, setPickerOpen } = useLanguage();
 
   const [activePage, setActivePage] = useState<AppRoute>(
@@ -106,6 +116,7 @@ export default function App() {
   const [appsSearch, setAppsSearch] = useState("");
   const [appsCategory, setAppsCategory] = useState("");
   const [liveApps, setLiveApps] = useState<StoreApp[]>([]);
+  const [storeCatalogReady, setStoreCatalogReady] = useState(false);
   const [stats, setStats] = useState<StoreStats>({
     totalApps: 0,
     totalDownloads: 0,
@@ -115,6 +126,15 @@ export default function App() {
   const [deepLinkDownloadingId, setDeepLinkDownloadingId] = useState<
     string | null
   >(null);
+  const [initialReviewAppId, setInitialReviewAppId] = useState<string | null>(
+    () => {
+      if (typeof window === "undefined") return null;
+      const reviewId = (
+        new URLSearchParams(window.location.search).get("review") || ""
+      ).trim();
+      return /^[a-zA-Z0-9_-]{1,128}$/.test(reviewId) ? reviewId : null;
+    }
+  );
 
   const notify = useCallback(
     (message: string, tone: "success" | "error" | "info" = "info") => {
@@ -137,10 +157,14 @@ export default function App() {
         totalApps: list.length,
         totalDownloads: list.reduce((sum, a) => sum + a.downloads, 0),
       });
+      if (list.length < 250) {
+        setStoreCatalogReady(true);
+        pruneMissingApps(new Set(list.map((a) => a.id)));
+      }
     } catch {
       // Storefront handles showcase fallback cleanly
     }
-  }, []);
+  }, [pruneMissingApps]);
 
   useEffect(() => {
     void refreshStore();
@@ -178,6 +202,56 @@ export default function App() {
     };
   }, [notify]);
 
+  useEffect(() => {
+    if (!authReady || !initialReviewAppId) return;
+    if (user?.role === "admin") {
+      setActivePage("admin");
+      if (typeof window !== "undefined") {
+        const params = new URLSearchParams(window.location.search);
+        if (params.has("review")) {
+          params.delete("review");
+          const qs = params.toString();
+          window.history.replaceState(
+            null,
+            "",
+            window.location.pathname + (qs ? `?${qs}` : "") + window.location.hash
+          );
+        }
+      }
+      return;
+    }
+
+    if (!user) {
+      setActivePage("auth");
+      notify(
+        "Admin चेक लिंक खोलने के लिए कृपया अपने Admin खाते से Sign In करें।",
+        "info"
+      );
+      return;
+    }
+
+    setInitialReviewAppId(null);
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      if (params.has("review")) {
+        params.delete("review");
+        const qs = params.toString();
+        window.history.replaceState(
+          null,
+          "",
+          window.location.pathname + (qs ? `?${qs}` : "") + window.location.hash
+        );
+      }
+    }
+    notify("यह चेक लिंक केवल Store Admin के लिए उपलब्ध है।", "error");
+  }, [authReady, initialReviewAppId, notify, user]);
+
+  useEffect(() => {
+    if (!lastStartedDownload) return;
+    const timer = setTimeout(() => clearLastStartedDownload(), 20000);
+    return () => clearTimeout(timer);
+  }, [clearLastStartedDownload, lastStartedDownload]);
+
   const closeDeepLinkedApp = useCallback(() => {
     setDeepLinkedApp(null);
     if (typeof window !== "undefined") {
@@ -194,14 +268,32 @@ export default function App() {
     }
   }, []);
 
+  useEffect(() => {
+    if (!storeCatalogReady || !deepLinkedApp) return;
+    const updated = liveApps.find((a) => a.id === deepLinkedApp.id);
+    if (!updated) {
+      closeDeepLinkedApp();
+    } else if (updated !== deepLinkedApp) {
+      setDeepLinkedApp(updated);
+    }
+  }, [closeDeepLinkedApp, deepLinkedApp, liveApps, storeCatalogReady]);
+
   async function handleDeepLinkDownload(app: StoreApp) {
+    const itemLabel = getStoreItemLabel(app.category, "hi");
+    if (isInstalled(app.id)) {
+      notify(
+        `${app.name} पहले से इंस्टॉल है। दोबारा इंस्टॉल करने से पहले My Library से Uninstall करें।`,
+        "info"
+      );
+      return;
+    }
     setDeepLinkDownloadingId(app.id);
     try {
-      const res = await recordAppDownload(app, user);
+      const res = await installApp(app);
       notify(
         res.recordedInHistory
-          ? `${app.name} की असली APK डाउनलोड शुरू हो गई और लाइब्रेरी में सेव हो गई।`
-          : `${app.name} की असली APK डाउनलोड शुरू हो गई!`,
+          ? `${app.name} ${itemLabel} सीधे आपके होम विंडो पर इंस्टॉल हो गया और My Library में सेव हो गया।`
+          : `${app.name} ${itemLabel} सीधे आपके होम विंडो पर इंस्टॉल हो गया!`,
         "success"
       );
       if (res.recordedInHistory) {
@@ -214,7 +306,7 @@ export default function App() {
       }
     } catch (err) {
       notify(
-        err instanceof Error ? err.message : "डाउनलोड शुरू नहीं हो पाया।",
+        err instanceof Error ? err.message : "इंस्टॉल शुरू नहीं हो पाया।",
         "error"
       );
     } finally {
@@ -394,20 +486,18 @@ export default function App() {
             }
           />
 
-          {isAuthenticated && (
-            <button
-              type="button"
-              onClick={() => setPickerOpen(true)}
-              title="Change Store Language"
-              aria-label="Choose app language"
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#172136] hover:bg-[#1e2b45] border border-[#2a3957] text-xs font-semibold text-[#e2e8f0] transition-colors whitespace-nowrap shrink-0"
-            >
-              <Globe size={15} className="text-[#60a5fa] shrink-0" />
-              <span className="uppercase" data-no-translate="true">
-                {language ? languageInfo.code : "Lang"}
-              </span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setPickerOpen(true)}
+            title="Change Store Language"
+            aria-label="Choose app language"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#172136] hover:bg-[#1e2b45] border border-[#2a3957] text-xs font-semibold text-[#e2e8f0] transition-colors whitespace-nowrap shrink-0"
+          >
+            <Globe size={15} className="text-[#60a5fa] shrink-0" />
+            <span className="uppercase" data-no-translate="true">
+              {language ? languageInfo.code : "Lang"}
+            </span>
+          </button>
 
           {isAuthenticated ? (
             <button
@@ -425,7 +515,7 @@ export default function App() {
               className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
             >
               <User size={15} />
-              Sign In
+              Login / Sign In
             </button>
           )}
 
@@ -473,35 +563,31 @@ export default function App() {
             className="lg:hidden w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium text-[#e2e8f0] hover:bg-[#172136]"
           >
             <User size={18} className="text-[#94a3b8]" />
-            {isAuthenticated ? "My Profile" : "Sign In"}
+            {isAuthenticated ? "My Profile" : "Login / Sign In"}
           </button>
 
           <div className="lg:hidden my-2 border-t border-[#1e293b]" />
 
-          {isAuthenticated && (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  setPickerOpen(true);
-                }}
-                className="w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl text-sm font-medium text-[#e2e8f0] hover:bg-[#172136]"
-              >
-                <span className="inline-flex items-center gap-3">
-                  <Globe size={18} className="text-[#60a5fa] shrink-0" />
-                  Language / भाषा चुनें
-                </span>
-                <span
-                  className="text-xs font-mono text-emerald-400"
-                  data-no-translate="true"
-                >
-                  {language ? languageInfo.nativeName : "Default"}
-                </span>
-              </button>
-              <div className="my-1.5 border-t border-[#1e293b]" />
-            </>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              setPickerOpen(true);
+            }}
+            className="w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl text-sm font-medium text-[#e2e8f0] hover:bg-[#172136]"
+          >
+            <span className="inline-flex items-center gap-3">
+              <Globe size={18} className="text-[#60a5fa] shrink-0" />
+              Language / भाषा चुनें
+            </span>
+            <span
+              className="text-xs font-mono text-emerald-400"
+              data-no-translate="true"
+            >
+              {language ? languageInfo.nativeName : "Default"}
+            </span>
+          </button>
+          <div className="my-1.5 border-t border-[#1e293b]" />
 
           <PWAInstallButton
             variant="menu"
@@ -575,6 +661,54 @@ export default function App() {
           </div>
         )}
 
+        {lastStartedDownload &&
+          isRealApkDownloadUrl(lastStartedDownload.apkUrl) && (
+            <div
+              role="region"
+              aria-label="Direct Mobile Download"
+              className="mb-6 px-4 py-3 rounded-xl bg-[#123d32]/85 border border-emerald-500/50 text-xs sm:text-sm text-[#d1fae5] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Download size={17} className="text-emerald-400 shrink-0" />
+                <span className="truncate">
+                  <strong className="text-white">
+                    {lastStartedDownload.name}
+                  </strong>{" "}
+                  सीधे आपके मोबाइल में डाउनलोड हो रहा है। यदि डाउनलोड अपने आप न दिखे, तो यहाँ टैप करें:
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={lastStartedDownload.apkUrl!.trim()}
+                  download={getSafeApkDownloadFilename(lastStartedDownload)}
+                  target={
+                    lastStartedDownload.apkUrl!.trim().startsWith("/api/apks/")
+                      ? undefined
+                      : "_blank"
+                  }
+                  rel={
+                    lastStartedDownload.apkUrl!.trim().startsWith("/api/apks/")
+                      ? undefined
+                      : "noopener noreferrer"
+                  }
+                  onClick={() => clearLastStartedDownload()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold whitespace-nowrap"
+                >
+                  <Download size={13} />
+                  Download to Phone
+                </a>
+                <button
+                  type="button"
+                  onClick={() => clearLastStartedDownload()}
+                  aria-label="Close download bar"
+                  className="p-1.5 rounded-lg hover:bg-white/10 text-[#a7f3d0]"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+          )}
+
         <div className="mb-7 flex flex-col sm:flex-row sm:items-end justify-between gap-2">
           <div>
             <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
@@ -590,6 +724,7 @@ export default function App() {
           {activePage === "home" && (
             <HomePage
               liveApps={liveApps}
+              storeCatalogReady={storeCatalogReady}
               stats={stats}
               onNavigate={navigate}
               onNotify={notify}
@@ -604,11 +739,14 @@ export default function App() {
               onStatsChange={setStats}
               onNotify={notify}
               onRequireAuth={() => navigate("auth")}
+              onOpenLibrary={() => navigate("downloads")}
+              onRefreshStore={refreshStore}
             />
           )}
 
           {activePage === "categories" && (
             <CategoriesPage
+              liveApps={liveApps}
               onSelectCategory={(cat) =>
                 navigate("apps", { category: cat, search: "" })
               }
@@ -616,17 +754,38 @@ export default function App() {
           )}
 
           {activePage === "downloads" && (
-            <DownloadsPage liveApps={liveApps} onNotify={notify} />
+            <DownloadsPage
+              liveApps={liveApps}
+              storeCatalogReady={storeCatalogReady}
+              onNotify={notify}
+              onRefreshStore={refreshStore}
+            />
           )}
 
           {activePage === "developer" && (
             <DeveloperPage
               onNotify={notify}
               onOpenLegal={(mode) => openLegalFromRoute(mode, "developer")}
+              onRefreshStore={refreshStore}
+              onSwitchAccount={() => {
+                void (async () => {
+                  if (isAuthenticated) {
+                    await logout();
+                  }
+                  setActivePage("auth");
+                })();
+              }}
             />
           )}
 
-          {activePage === "admin" && <AdminPage onNotify={notify} />}
+          {activePage === "admin" && (
+            <AdminPage
+              initialReviewAppId={initialReviewAppId}
+              onClearInitialReviewApp={() => setInitialReviewAppId(null)}
+              onNotify={notify}
+              onRefreshStore={refreshStore}
+            />
+          )}
 
           {activePage === "profile" && (
             <ProfilePage onNavigate={navigate} onLogout={handleLogout} />
@@ -806,6 +965,10 @@ export default function App() {
           onRequireAuth={() => {
             closeDeepLinkedApp();
             navigate("auth");
+          }}
+          onOpenLibrary={() => {
+            closeDeepLinkedApp();
+            navigate("downloads");
           }}
         />
       )}

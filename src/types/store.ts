@@ -46,9 +46,10 @@ export const VALIDATION_LIMITS = {
   CATEGORY_MAX: 100,
   VERSION_MAX: 30,
   PACKAGE_NAME_MAX: 200,
-  PACKAGE_NAME_REGEX: /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$/,
+  PACKAGE_NAME_REGEX: /^[a-z][a-z0-9_]{1,}(\.[a-z][a-z0-9_]{1,})+$/,
   ICON_MAX_LENGTH: 40000,
   PRIVACY_URL_MAX: 500,
+  TEST_PLAY_URL_MAX: 1000,
   SCREENSHOT_MAX_COUNT: 4,
   SCREENSHOT_MAX_LENGTH: 150000,
   DATA_SAFETY_NOTE_MAX: 250,
@@ -124,6 +125,7 @@ export interface StoreApp {
   version: string;
   packageName: string;
   apkUrl: string | null;
+  testPlayUrl?: string | null;
   apkFileName: string | null;
   apkSizeBytes: number | null;
   iconUrl: string | null;
@@ -194,6 +196,16 @@ export interface DownloadRecord {
   downloadedAt: string;
 }
 
+export interface InstalledAppRecord {
+  id: string;
+  userId: string;
+  appId: string;
+  appName: string;
+  appCategory: string;
+  appVersion: string;
+  installedAt: string;
+}
+
 export interface AppSubmissionInput {
   name: string;
   description: string;
@@ -208,6 +220,7 @@ export interface AppSubmissionInput {
   dataSafetyNote: string;
   whatsNew?: string;
   externalApkUrl?: string;
+  testPlayUrl?: string;
 }
 
 export interface DeveloperDashboardData {

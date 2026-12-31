@@ -133,17 +133,34 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
     activeLanguageRef.current = language;
   }, [language]);
 
-  // Sync user's saved Firestore preferredLanguage on sign-in
+  const prevUidRef = useRef<string | null>(null);
+
+  // Sync user's saved Firestore preferredLanguage on sign-in or account switch
   useEffect(() => {
-    if (user?.preferredLanguage) {
+    const currentUid = user?.uid || null;
+    if (currentUid && user?.preferredLanguage) {
       setLanguage(user.preferredLanguage);
       try {
         localStorage.setItem(LOCAL_LANG_KEY, user.preferredLanguage);
       } catch {
         // ignore
       }
+    } else if (
+      currentUid &&
+      prevUidRef.current &&
+      prevUidRef.current !== currentUid &&
+      !user?.preferredLanguage
+    ) {
+      // Switched to another account that has no saved preference -> reset to default
+      setLanguage(null);
+      try {
+        localStorage.removeItem(LOCAL_LANG_KEY);
+      } catch {
+        // ignore
+      }
     }
-  }, [user?.preferredLanguage]);
+    prevUidRef.current = currentUid;
+  }, [user?.uid, user?.preferredLanguage]);
 
   const getLangCache = useCallback((langCode: string): Map<string, string> => {
     const key = langCode.toLowerCase();

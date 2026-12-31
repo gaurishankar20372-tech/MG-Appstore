@@ -76,8 +76,17 @@ service cloud.firestore {
         val.size() <= 1000 &&
         (
           val.matches('^https://[^\\s]+$') ||
-          val.matches('^/api/apks/[a-zA-Z0-9\\-]+/[a-zA-Z0-9._\\-]+\\.apk$')
+          val.matches('^/api/apks/[a-zA-Z0-9\\-]+/[a-zA-Z0-9._\\-]+\\.[aA][pP][kK]$')
         );
+    }
+
+    function isValidRealPackageName(pkg) {
+      return pkg is string &&
+        pkg.size() >= 5 &&
+        pkg.size() <= 200 &&
+        pkg.matches('^[a-z][a-z0-9_]{1,}(\\.[a-z][a-z0-9_]{1,})+$') &&
+        !pkg.matches('^(com|org|net|in|io|app|dev|co|me)\\.(example|test|testing|demo|sample|fake|dummy|temp|tmp|placeholder|yourcompany|yourapp|appname|packagename|localhost|foobar|asdf|qwerty)(\\..*)?$') &&
+        !pkg.matches('.*\\.(example|test|testing|demo|sample|fake|dummy|placeholder|localhost|yourapp|yourcompany)(\\..+)?$');
     }
 
     // Validation Blueprints
@@ -137,7 +146,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'name', 'description', 'category', 'version', 'packageName',
-          'apkUrl', 'apkFileName', 'apkSizeBytes', 'iconUrl', 'privacyPolicyUrl',
+          'apkUrl', 'testPlayUrl', 'apkFileName', 'apkSizeBytes', 'iconUrl', 'privacyPolicyUrl',
           'screenshots', 'internetMode', 'sharesUserData', 'dataSafetyNote',
           'rating', 'ratingCount', 'whatsNew', 'rejectionReason',
           'scanStatus', 'scanScore', 'scanSummary',
@@ -152,6 +161,7 @@ service cloud.firestore {
         data.packageName is string && data.packageName.size() >= 3 && data.packageName.size() <= 200 &&
         data.packageName.matches('^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$') &&
         (!('apkUrl' in data) || data.apkUrl == null || (data.apkUrl is string && data.apkUrl.size() <= 1000)) &&
+        (!('testPlayUrl' in data) || data.testPlayUrl == null || (data.testPlayUrl is string && data.testPlayUrl.size() >= 12 && data.testPlayUrl.size() <= 1000 && data.testPlayUrl.matches('^https://[^\\s]+$'))) &&
         (!('apkFileName' in data) || data.apkFileName == null || (data.apkFileName is string && data.apkFileName.size() <= 255)) &&
         (!('apkSizeBytes' in data) || data.apkSizeBytes == null || (data.apkSizeBytes is number && data.apkSizeBytes >= 0 && data.apkSizeBytes <= 209715200)) &&
         (!('iconUrl' in data) || data.iconUrl == null || isSafeImageRef(data.iconUrl, 40000)) &&
@@ -235,6 +245,21 @@ service cloud.firestore {
         data.downloadedAt is timestamp;
     }
 
+    function isValidInstalledApp(data) {
+      return data.keys().hasAll([
+          'userId', 'appId', 'appName', 'appCategory', 'appVersion', 'installedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'appId', 'appName', 'appCategory', 'appVersion', 'installedAt'
+        ]) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.appId is string && data.appId.size() >= 1 && data.appId.size() <= 128 && data.appId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.appName is string && data.appName.size() >= 1 && data.appName.size() <= 150 &&
+        data.appCategory is string && data.appCategory.size() >= 1 && data.appCategory.size() <= 100 &&
+        data.appVersion is string && data.appVersion.size() >= 1 && data.appVersion.size() <= 30 &&
+        data.installedAt is timestamp;
+    }
+
     // Connection check document for startup verification
     match /test/connection {
       allow get: if true;
@@ -260,8 +285,9 @@ service cloud.firestore {
       allow update: if isVerifiedUser() &&
         isValidId(userId) &&
         isValidUserProfile(incoming()) &&
-        incoming().uid == existing().uid &&
-        incoming().createdAt == existing().createdAt &&
+        incoming().uid == userId &&
+        (!('uid' in existing()) || incoming().uid == existing().uid) &&
+        (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
         incoming().updatedAt == request.time &&
         (
           (isOwner(userId) &&
@@ -277,8 +303,7 @@ service cloud.firestore {
             existsAfter(/databases/$(database)/documents/developer_requests/$(userId)) &&
             getAfter(/databases/$(database)/documents/developer_requests/$(userId)).data.status == 'approved' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'developerIdCode', 'country', 'updatedAt'])) ||
-          (isAdmin() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'name', 'developerIdCode', 'country', 'preferredLanguage', 'updatedAt']))
+          isAdmin()
         );
 
       allow delete: if isValidId(userId) && isAdmin();
@@ -306,6 +331,36 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['email', 'studioPasscodeHash', 'updatedAt']);
 
         allow delete: if isValidId(userId) && isAdmin();
+      }
+
+      // Per-user installed apps & games (prevents reinstall until uninstalled)
+      match /installed/{appId} {
+        allow get: if isValidId(userId) && isValidId(appId) &&
+          exists(/databases/$(database)/documents/users/$(userId)) &&
+          (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) &&
+          exists(/databases/$(database)/documents/users/$(userId)) &&
+          (isOwner(userId) || isAdmin());
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(appId) &&
+          isOwner(userId) &&
+          exists(/databases/$(database)/documents/users/$(userId)) &&
+          isValidInstalledApp(incoming()) &&
+          incoming().userId == userId &&
+          incoming().appId == appId &&
+          incoming().installedAt == request.time &&
+          exists(/databases/$(database)/documents/apps/$(appId)) &&
+          get(/databases/$(database)/documents/apps/$(appId)).data.status == 'approved';
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(appId) &&
+          isOwner(userId) &&
+          exists(/databases/$(database)/documents/users/$(userId));
       }
     }
 
@@ -336,8 +391,9 @@ service cloud.firestore {
       allow update: if isVerifiedUser() &&
         isValidId(requestId) &&
         isValidDeveloperRequest(incoming()) &&
-        incoming().uid == existing().uid &&
-        incoming().createdAt == existing().createdAt &&
+        incoming().uid == requestId &&
+        (!('uid' in existing()) || incoming().uid == existing().uid) &&
+        (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
         incoming().updatedAt == request.time &&
         (
           (isOwner(requestId) &&
@@ -351,10 +407,7 @@ service cloud.firestore {
               'appPurpose', 'portfolioUrl', 'status', 'developerCode', 'adminNote',
               'acceptedTermsAt', 'updatedAt'
             ])) ||
-          (isAdmin() &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'developerCode', 'adminNote', 'updatedAt'
-            ]))
+          isAdmin()
         );
 
       allow delete: if isValidId(requestId) && isAdmin();
@@ -384,6 +437,7 @@ service cloud.firestore {
       allow create: if isVerifiedUser() &&
         isValidId(appId) &&
         isValidStoreApp(incoming()) &&
+        isValidRealPackageName(incoming().packageName) &&
         isDeveloperOrAdmin() &&
         incoming().developerId == request.auth.uid &&
         incoming().iconUrl is string &&
@@ -420,7 +474,7 @@ service cloud.firestore {
               'iconUrl', 'privacyPolicyUrl', 'screenshots',
               'internetMode', 'sharesUserData', 'dataSafetyNote',
               'whatsNew', 'rejectionReason',
-              'apkUrl', 'apkFileName', 'apkSizeBytes',
+              'apkUrl', 'testPlayUrl', 'apkFileName', 'apkSizeBytes',
               'scanStatus', 'scanScore', 'scanSummary', 'junkFilesCount',
               'harmfulFilesCount', 'hasValidManifest', 'hasDexCode', 'hasSignature',
               'status', 'updatedAt'
@@ -499,11 +553,18 @@ service cloud.firestore {
           exists(/databases/$(database)/documents/apps/$(appId)) &&
           get(/databases/$(database)/documents/apps/$(appId)).data.status == 'approved';
 
-        allow delete: if isValidId(appId) && isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow delete: if isValidId(appId) && isValidId(userId) && (
+          isOwner(userId) ||
+          isAdmin() ||
+          (isVerifiedUser() &&
+            exists(/databases/$(database)/documents/apps/$(appId)) &&
+            get(/databases/$(database)/documents/apps/$(appId)).data.developerId == request.auth.uid &&
+            isDeveloperOrAdmin())
+        );
       }
     }
 
-    // Download History Records (immutable)
+    // Download History Records (owners can view or delete their own download entries)
     match /downloads/{downloadId} {
       allow get: if isValidId(downloadId) && isSignedIn() && (
         resource.data.userId == request.auth.uid || isAdmin()
@@ -520,7 +581,11 @@ service cloud.firestore {
         exists(/databases/$(database)/documents/apps/$(incoming().appId)) &&
         get(/databases/$(database)/documents/apps/$(incoming().appId)).data.status == 'approved';
 
-      allow update, delete: if false;
+      allow update: if false;
+
+      allow delete: if isVerifiedUser() &&
+        isValidId(downloadId) &&
+        (resource.data.userId == request.auth.uid || isAdmin());
     }
 
     // User Safety & Policy Reports on Approved Apps

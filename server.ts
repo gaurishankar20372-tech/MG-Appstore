@@ -25,6 +25,7 @@ interface FirebaseConfigFile {
 }
 
 const devNotifyCooldowns = new Map<string, number>();
+const welcomeNotifyCooldowns = new Map<string, number>();
 const apkUploadBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function loadFirebaseConfig(): FirebaseConfigFile {
@@ -156,6 +157,62 @@ async function isAppOwnerInFirestore(
   }
 }
 
+interface VerifiedDeveloperRequestRecord {
+  status: string;
+  email: string;
+  applicantName: string;
+  studioName: string;
+  country: string;
+  developerCode: string;
+}
+
+async function getDeveloperRequestInFirestore(
+  uid: string,
+  idToken: string
+): Promise<VerifiedDeveloperRequestRecord | null> {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
+    return null;
+  }
+  const config = loadFirebaseConfig();
+  if (!config.projectId || !config.firestoreDatabaseId) {
+    return null;
+  }
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      config.projectId
+    )}/databases/${encodeURIComponent(
+      config.firestoreDatabaseId
+    )}/documents/developer_requests/${encodeURIComponent(uid)}`;
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) return null;
+    const data = (await response.json()) as {
+      fields?: {
+        status?: { stringValue?: string };
+        email?: { stringValue?: string };
+        applicantName?: { stringValue?: string };
+        studioName?: { stringValue?: string };
+        country?: { stringValue?: string };
+        developerCode?: { stringValue?: string };
+      };
+    };
+    const f = data.fields;
+    if (!f) return null;
+    return {
+      status: f.status?.stringValue || "",
+      email: (f.email?.stringValue || "").trim().toLowerCase(),
+      applicantName: (f.applicantName?.stringValue || "").trim(),
+      studioName: (f.studioName?.stringValue || "").trim(),
+      country: (f.country?.stringValue || "").trim(),
+      developerCode: (f.developerCode?.stringValue || "").trim(),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function sanitizeApkFileName(rawHeader: unknown): string | null {
   let decoded = String(rawHeader ?? "").trim();
   try {
@@ -171,10 +228,9 @@ function sanitizeApkFileName(rawHeader: unknown): string | null {
     .replace(/[^a-zA-Z0-9._-]+/g, "_")
     .replace(/^[._-]+/, "")
     .slice(0, 120);
-  const finalName = cleaned.toLowerCase().endsWith(".apk")
-    ? cleaned
-    : `${cleaned.replace(/\.apk$/i, "") || "app"}.apk`;
-  return /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.apk$/i.test(finalName)
+  const stem = cleaned.replace(/\.apk$/i, "").replace(/[._-]+$/, "") || "app";
+  const finalName = `${stem}.apk`;
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.apk$/.test(finalName)
     ? finalName
     : "app-release.apk";
 }
@@ -341,6 +397,16 @@ async function startServer() {
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
+  app.use((_req: Request, res: Response, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader(
+      "Permissions-Policy",
+      "camera=(), microphone=(), geolocation=()"
+    );
+    res.setHeader("X-DNS-Prefetch-Control", "off");
+    next();
+  });
   app.use(express.json({ limit: "48kb" }));
 
   app.get("/api/health", (_req: Request, res: Response) => {
@@ -363,6 +429,23 @@ async function startServer() {
         res.status(401).json({ sent: false, message: "Authentication required." });
         return;
       }
+
+      const now = Date.now();
+      const lastWelcome = welcomeNotifyCooldowns.get(caller.localId) || 0;
+      if (now - lastWelcome < 60_000) {
+        res.json({
+          sent: false,
+          configured: Boolean(process.env.SMTP_USER && process.env.SMTP_PASS),
+          message: "Welcome notification recently processed.",
+        });
+        return;
+      }
+      if (welcomeNotifyCooldowns.size > 500) {
+        for (const [k, t] of welcomeNotifyCooldowns.entries()) {
+          if (now - t > 120_000) welcomeNotifyCooldowns.delete(k);
+        }
+      }
+      welcomeNotifyCooldowns.set(caller.localId, now);
 
       const mail = createSmtpTransporter();
       if (!mail) {
@@ -441,32 +524,18 @@ async function startServer() {
         return;
       }
 
-      const recipientEmail = stripHeaderChars(
+      let recipientEmail = stripHeaderChars(
         req.body?.recipientEmail,
         180
       ).toLowerCase();
-      const developerName = stripHeaderChars(req.body?.developerName, 120);
-      const studioName = stripHeaderChars(req.body?.studioName, 120);
-      const country = stripHeaderChars(req.body?.country, 80);
-      const developerCode = stripHeaderChars(req.body?.developerCode, 32);
+      let developerName = stripHeaderChars(req.body?.developerName, 120);
+      let studioName = stripHeaderChars(req.body?.studioName, 120);
+      let country = stripHeaderChars(req.body?.country, 80);
+      let developerCode = stripHeaderChars(req.body?.developerCode, 32);
       const eventType =
         req.body?.eventType === "rejected" ? "rejected" : "approved";
 
-      if (
-        !recipientEmail ||
-        !isValidEmailFormat(recipientEmail) ||
-        !developerName
-      ) {
-        res.status(400).json({
-          sent: false,
-          configured: false,
-          message: "Invalid recipient email or developer name.",
-        });
-        return;
-      }
-
-      const isVerifiedAdmin =
-        ADMIN_EMAILS.has(caller.email) && caller.emailVerified;
+      const isVerifiedAdmin = await isAdminAccount(caller, token);
 
       if (eventType === "rejected" && !isVerifiedAdmin) {
         res.status(403).json({
@@ -478,6 +547,38 @@ async function startServer() {
       }
 
       if (!isVerifiedAdmin) {
+        const verifiedReq = await getDeveloperRequestInFirestore(
+          caller.localId,
+          token
+        );
+        if (!verifiedReq || verifiedReq.status !== "approved") {
+          res.status(403).json({
+            sent: false,
+            configured: false,
+            message: "Verified approved developer account required.",
+          });
+          return;
+        }
+
+        // Never trust arbitrary email targets from non-admin clients (prevents SMTP open-relay abuse)
+        recipientEmail = stripHeaderChars(
+          verifiedReq.email || caller.email,
+          180
+        ).toLowerCase();
+        developerName = stripHeaderChars(
+          verifiedReq.applicantName || developerName,
+          120
+        );
+        studioName = stripHeaderChars(
+          verifiedReq.studioName || developerName,
+          120
+        );
+        country = stripHeaderChars(verifiedReq.country || country, 80);
+        developerCode = stripHeaderChars(
+          verifiedReq.developerCode || developerCode,
+          32
+        );
+
         const now = Date.now();
         const lastSent = devNotifyCooldowns.get(caller.localId) || 0;
         if (now - lastSent < 10_000) {
@@ -494,6 +595,19 @@ async function startServer() {
           }
         }
         devNotifyCooldowns.set(caller.localId, now);
+      }
+
+      if (
+        !recipientEmail ||
+        !isValidEmailFormat(recipientEmail) ||
+        !developerName
+      ) {
+        res.status(400).json({
+          sent: false,
+          configured: false,
+          message: "Invalid recipient email or developer name.",
+        });
+        return;
       }
 
       const mail = createSmtpTransporter();
@@ -520,7 +634,7 @@ async function startServer() {
       const text =
         eventType === "rejected"
           ? `नमस्ते ${developerName},\n\nMG AppStore Admin द्वारा आपके डेवलपर खाते को अभी अस्वीकार/रोक दिया गया है। अधिक जानकारी के लिए ऐप के Developer सेक्शन में लॉग इन करें।\n\nMG AppStore (MG Shankar Tech)`
-          : `नमस्ते ${developerName},\n\nबधाई हो! आपका MG AppStore डेवलपर अकाउंट बन चुका है और स्वतः स्वीकृत हो गया है।\n\nDeveloper ID: ${developerCode}\nStudio: ${studioName}\nCountry: ${country}\nEmail: ${recipientEmail}\n\nअब आप MG AppStore के Developer Studio में जाकर अपने Android ऐप्स और APK अपलोड कर सकते हैं।\n\nधन्यवाद,\nMG AppStore · MG Shankar Tech`;
+          : `नमस्ते ${developerName},\n\nबधाई हो! आपका MG AppStore डेवलपर अकाउंट बन चुका है और स्वतः स्वीकृत हो गया है।\n\nDeveloper ID: ${developerCode}\nStudio: ${studioName}\nCountry: ${country}\nEmail: ${recipientEmail}\n\nअब आप MG AppStore के Developer Studio में जाकर अपने Android ऐप्स और गेम्स अपलोड कर सकते हैं।\n\nधन्यवाद,\nMG AppStore · MG Shankar Tech`;
 
       const html =
         eventType === "rejected"
@@ -730,7 +844,7 @@ async function startServer() {
       if (!caller) {
         res.status(401).json({
           success: false,
-          message: "APK अपलोड करने के लिए Sign In आवश्यक है।",
+          message: "ऐप/गेम पैकेज अपलोड करने के लिए Sign In आवश्यक है।",
         });
         return;
       }
@@ -740,7 +854,7 @@ async function startServer() {
         res.status(403).json({
           success: false,
           message:
-            "केवल सक्रिय Developer या Admin अकाउंट ही असली APK फ़ाइल अपलोड कर सकते हैं।",
+            "केवल सक्रिय Developer या Admin अकाउंट ही असली ऐप/गेम पैकेज फ़ाइल अपलोड कर सकते हैं।",
         });
         return;
       }
@@ -757,7 +871,7 @@ async function startServer() {
         if (bucket.count > 15) {
           res.status(429).json({
             success: false,
-            message: "बहुत अधिक APK अपलोड प्रयास। कृपया थोड़ी देर बाद प्रयास करें।",
+            message: "बहुत अधिक पैकेज अपलोड प्रयास। कृपया थोड़ी देर बाद प्रयास करें।",
           });
           return;
         }
@@ -772,7 +886,7 @@ async function startServer() {
       if (!safeFileName) {
         res.status(400).json({
           success: false,
-          message: "केवल वैध .apk पैकेज फ़ाइल ही अपलोड की जा सकती है।",
+          message: "केवल वैध Android ऐप/गेम इंस्टॉलर पैकेज फ़ाइल ही अपलोड की जा सकती है।",
         });
         return;
       }
@@ -781,7 +895,7 @@ async function startServer() {
       if (declaredLength > MAX_APK_BYTES) {
         res.status(413).json({
           success: false,
-          message: "APK फ़ाइल का आकार अधिकतम 200 MB से अधिक नहीं हो सकता।",
+          message: "पैकेज फ़ाइल का आकार अधिकतम 200 MB से अधिक नहीं हो सकता।",
         });
         return;
       }
@@ -834,11 +948,11 @@ async function startServer() {
       });
 
       req.on("error", () => {
-        failUpload(400, "APK अपलोड स्ट्रीम बाधित हो गई।");
+        failUpload(400, "पैकेज अपलोड स्ट्रीम बाधित हो गई।");
       });
 
       writeStream.on("error", () => {
-        failUpload(500, "सर्वर पर APK फ़ाइल सेव करने में समस्या आई।");
+        failUpload(500, "सर्वर पर ऐप/गेम पैकेज फ़ाइल सेव करने में समस्या आई।");
       });
 
       req.on("data", (chunk: Buffer) => {
@@ -847,7 +961,7 @@ async function startServer() {
         if (totalBytes > MAX_APK_BYTES) {
           failUpload(
             413,
-            "APK फ़ाइल का आकार अधिकतम 200 MB सीमा से अधिक है।"
+            "पैकेज फ़ाइल का आकार अधिकतम 200 MB सीमा से अधिक है।"
           );
           return;
         }
@@ -865,7 +979,7 @@ async function startServer() {
             if (!isZipMagic) {
               failUpload(
                 400,
-                "अमान्य APK फ़ाइल: यह वैध Android APK (ZIP) पैकेज नहीं है।"
+                "अमान्य पैकेज फ़ाइल: यह वैध Android ऐप/गेम बिल्ड नहीं है।"
               );
               return;
             }
@@ -884,14 +998,14 @@ async function startServer() {
       req.on("end", () => {
         if (aborted) return;
         if (totalBytes < 64 || headerProbe.length < 4) {
-          failUpload(400, "अमान्य या खाली APK फ़ाइल अपलोड की गई।");
+          failUpload(400, "अमान्य या खाली ऐप/गेम पैकेज फ़ाइल अपलोड की गई।");
           return;
         }
         writeStream.end(() => {
           if (aborted) return;
           fs.rename(resolvedTemp, resolvedFinal, (renameErr) => {
             if (renameErr) {
-              failUpload(500, "APK पैकेज को अंतिम रूप देने में समस्या आई।");
+              failUpload(500, "ऐप/गेम पैकेज को अंतिम रूप देने में समस्या आई।");
               return;
             }
             tempPath = null;
@@ -906,7 +1020,7 @@ async function startServer() {
                 if (!res.headersSent) {
                   res.status(500).json({
                     success: false,
-                    message: "APK मेटाडेटा सेव करने में समस्या आई।",
+                    message: "पैकेज मेटाडेटा सेव करने में समस्या आई।",
                   });
                 }
                 return;
@@ -933,7 +1047,7 @@ async function startServer() {
           message:
             error instanceof Error
               ? error.message
-              : "APK अपलोड करने में सर्वर त्रुटि हुई।",
+              : "पैकेज अपलोड करने में सर्वर त्रुटि हुई।",
         });
       }
     }
@@ -945,13 +1059,13 @@ async function startServer() {
       const rawFileName = String(req.params.fileName || "app.apk").trim();
 
       if (!/^[a-f0-9-]{8,64}$/i.test(apkId)) {
-        res.status(400).json({ error: "Invalid APK identifier." });
+        res.status(400).json({ error: "Invalid package identifier." });
         return;
       }
 
       const safeFileName = sanitizeApkFileName(rawFileName);
       if (!safeFileName) {
-        res.status(400).json({ error: "Invalid APK file name." });
+        res.status(400).json({ error: "Invalid package file name." });
         return;
       }
 
@@ -967,13 +1081,13 @@ async function startServer() {
       } catch {
         res.status(404).json({
           error:
-            "यह APK पैकेज फ़ाइल अभी सर्वर पर उपलब्ध नहीं है। डेवलपर को पुनः अपलोड करने की आवश्यकता हो सकती है।",
+            "यह ऐप/गेम पैकेज फ़ाइल अभी सर्वर पर उपलब्ध नहीं है। डेवलपर को पुनः अपलोड करने की आवश्यकता हो सकती है।",
         });
         return;
       }
 
       if (!stat.isFile() || stat.size <= 0) {
-        res.status(404).json({ error: "APK binary unavailable." });
+        res.status(404).json({ error: "Package binary unavailable." });
         return;
       }
 
@@ -1017,15 +1131,37 @@ async function startServer() {
         res.status(206);
         res.setHeader("Content-Range", `bytes ${start}-${end}/${stat.size}`);
         res.setHeader("Content-Length", String(chunkSize));
-        fs.createReadStream(filePath, { start, end }).pipe(res);
+        const rangeStream = fs.createReadStream(filePath, { start, end });
+        rangeStream.on("error", () => {
+          if (!res.headersSent) {
+            res.status(500).json({ error: "Failed to stream package file." });
+          } else {
+            res.end();
+          }
+        });
+        res.on("close", () => {
+          if (!rangeStream.destroyed) rangeStream.destroy();
+        });
+        rangeStream.pipe(res);
         return;
       }
 
       res.setHeader("Content-Length", String(stat.size));
-      fs.createReadStream(filePath).pipe(res);
+      const fullStream = fs.createReadStream(filePath);
+      fullStream.on("error", () => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: "Failed to stream package file." });
+        } else {
+          res.end();
+        }
+      });
+      res.on("close", () => {
+        if (!fullStream.destroyed) fullStream.destroy();
+      });
+      fullStream.pipe(res);
     } catch {
       if (!res.headersSent) {
-        res.status(500).json({ error: "Failed to stream APK file." });
+        res.status(500).json({ error: "Failed to stream package file." });
       }
     }
   };
@@ -1057,7 +1193,7 @@ async function startServer() {
 
       const apkId = String(req.params.apkId || "").trim();
       if (!/^[a-f0-9-]{8,64}$/i.test(apkId)) {
-        res.status(400).json({ success: false, message: "Invalid APK identifier." });
+        res.status(400).json({ success: false, message: "Invalid package identifier." });
         return;
       }
 
@@ -1094,7 +1230,7 @@ async function startServer() {
         if (!allowedOwner) {
           res.status(403).json({
             success: false,
-            message: "आप केवल अपनी ही अपलोड की गई APK फ़ाइल हटा सकते हैं।",
+            message: "आप केवल अपनी ही अपलोड की गई पैकेज फ़ाइल हटा सकते हैं।",
           });
           return;
         }
@@ -1110,7 +1246,7 @@ async function startServer() {
       ]);
       res.json({ success: true });
     } catch {
-      res.status(500).json({ success: false, message: "Failed to remove APK binary." });
+      res.status(500).json({ success: false, message: "Failed to remove package binary." });
     }
   });
 
@@ -1119,9 +1255,83 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== "production") {
+    app.get("/@vite/client", (_req: Request, res: Response) => {
+      res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store");
+      res.send(`
+const sheetsMap = new Map();
+if (typeof document !== "undefined") {
+  document.querySelectorAll("style[data-vite-dev-id]").forEach((el) => {
+    const id = el.getAttribute("data-vite-dev-id");
+    if (id) sheetsMap.set(id, el);
+  });
+}
+const cspNonce =
+  typeof document !== "undefined"
+    ? document.querySelector("meta[property=csp-nonce]")?.getAttribute("content") ||
+      document.querySelector("meta[property=csp-nonce]")?.nonce
+    : undefined;
+let lastInsertedStyle;
+
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement("style");
+    style.setAttribute("type", "text/css");
+    style.setAttribute("data-vite-dev-id", id);
+    style.textContent = content;
+    if (cspNonce) style.setAttribute("nonce", cspNonce);
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => {
+        lastInsertedStyle = undefined;
+      }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement("afterend", style);
+    }
+    lastInsertedStyle = style;
+  } else {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style && style.parentNode) {
+    style.parentNode.removeChild(style);
+  }
+  sheetsMap.delete(id);
+}
+
+export function injectQuery(url, queryToInject) {
+  if (!url || (url[0] !== "." && url[0] !== "/")) return url;
+  const pathname = url.replace(/[?#].*$/, "");
+  const { search, hash } = new URL(url, "http://vite.dev");
+  return \`\${pathname}?\${queryToInject}\${search ? "&" + search.slice(1) : ""}\${hash || ""}\`;
+}
+
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+
+export class ErrorOverlay extends (typeof HTMLElement !== "undefined" ? HTMLElement : class {}) {}
+`);
+    });
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: "spa",
     });
     app.use(vite.middlewares);

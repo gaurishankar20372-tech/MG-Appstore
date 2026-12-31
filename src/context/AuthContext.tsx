@@ -32,7 +32,7 @@ interface AuthContextValue {
   continueWithEmailPassword: (
     email: string,
     password: string,
-    options?: { acceptedLegal?: boolean }
+    options?: { acceptedLegal?: boolean; mode?: "login" | "signup" | "auto" }
   ) => Promise<AuthResult>;
   sendPasswordReset: (
     email: string
@@ -138,7 +138,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     async (
       email: string,
       password: string,
-      options?: { acceptedLegal?: boolean }
+      options?: { acceptedLegal?: boolean; mode?: "login" | "signup" | "auto" }
     ): Promise<AuthResult> => {
       if (!options?.acceptedLegal) {
         return {
@@ -161,6 +161,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         };
       }
 
+      const mode = options?.mode ?? "auto";
+
       try {
         const credential = await signInWithEmailAndPassword(
           auth,
@@ -181,6 +183,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         if (!isCredentialMiss) {
           return { success: false, message: mapFirebaseAuthError(signInErr) };
+        }
+
+        if (mode === "login") {
+          return {
+            success: false,
+            needsGoogleOrReset: true,
+            message:
+              code === "auth/user-not-found"
+                ? "इस ईमेल से कोई अकाउंट नहीं मिला। नया अकाउंट बनाने के लिए 'Create Account (Sign Up)' टैब चुनें, या ऊपर 'Login with Google' से लॉगिन करें।"
+                : "ईमेल या पासवर्ड गलत है (या यह Gmail Google Login से जुड़ा है)। कृपया सही पासवर्ड डालें, नया अकाउंट बनाएं, या 'Login with Google' / पासवर्ड रीसेट का उपयोग करें।",
+          };
         }
 
         // Automatically create account if this email has never been registered before

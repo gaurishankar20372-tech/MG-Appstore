@@ -16,7 +16,23 @@ const PACKAGE_ICON_MAP: Record<string, string> = {
   "com.mgshankartech.vyaparkhata": iconVyaparImg,
 };
 
-export function resolveAppIcon(app: Pick<StoreApp, "iconUrl" | "packageName" | "name">): string | null {
+export function isGameCategory(category: string | null | undefined): boolean {
+  return (category || "").trim().toLowerCase() === "games";
+}
+
+export function getStoreItemLabel(
+  category: string | null | undefined,
+  lang: "hi" | "en" = "hi"
+): string {
+  if (isGameCategory(category)) {
+    return lang === "en" ? "Game" : "गेम";
+  }
+  return lang === "en" ? "App" : "ऐप";
+}
+
+export function resolveAppIcon(
+  app: Pick<StoreApp, "iconUrl" | "packageName" | "name">
+): string | null {
   if (app.iconUrl) return app.iconUrl;
   const byPkg = PACKAGE_ICON_MAP[app.packageName.toLowerCase()];
   if (byPkg) return byPkg;
@@ -25,7 +41,7 @@ export function resolveAppIcon(app: Pick<StoreApp, "iconUrl" | "packageName" | "
   if (lower.includes("shiksha") || lower.includes("tutor")) return iconShikshaImg;
   if (lower.includes("bhasha") || lower.includes("ai")) return iconBhashaImg;
   if (lower.includes("chess")) return iconChessImg;
-  if (lower.includes("apk") || lower.includes("inspector")) return iconApkInspectorImg;
+  if (lower.includes("inspector")) return iconApkInspectorImg;
   if (lower.includes("vyapar") || lower.includes("khata")) return iconVyaparImg;
   return null;
 }
@@ -36,6 +52,8 @@ export function formatApkSize(bytes: number | null | undefined): string {
   if (mb >= 1) return `${mb.toFixed(1)} MB`;
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
+
+export const formatBuildSize = formatApkSize;
 
 export function formatCompactDownloads(count: number): string {
   if (count >= 100000) return `${(count / 100000).toFixed(1)}L+`;
