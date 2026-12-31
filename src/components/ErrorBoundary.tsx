@@ -37,7 +37,17 @@ export class ErrorBoundary extends Component<Props, State> {
           path?: string;
         };
         if (parsed.error) {
-          friendlyMessage = `${parsed.operationType || "operation"} (${parsed.path || "unknown"}): ${parsed.error}`;
+          const lower = parsed.error.toLowerCase();
+          if (
+            lower.includes("unavailable") ||
+            lower.includes("the client is offline") ||
+            lower.includes("could not reach cloud firestore backend")
+          ) {
+            friendlyMessage =
+              "इंटरनेट या सर्वर कनेक्शन अस्थायी रूप से उपलब्ध नहीं है। कृपया नेटवर्क जांचकर पुनः प्रयास करें।";
+          } else {
+            friendlyMessage = `${parsed.operationType || "operation"} (${parsed.path || "unknown"}): ${parsed.error}`;
+          }
         }
       } catch {
         // Non-JSON error message

@@ -64,6 +64,8 @@ function mapFirebaseAuthError(err: unknown): string {
       return "बहुत अधिक प्रयास किए गए। कृपया कुछ मिनट बाद पुनः प्रयास करें।";
     case "auth/popup-closed-by-user":
       return "Google साइन-इन विंडो बंद कर दी गई। पुनः प्रयास करें।";
+    case "auth/network-request-failed":
+      return "इंटरनेट या सर्वर कनेक्शन उपलब्ध नहीं है। कृपया नेटवर्क जांचकर पुनः प्रयास करें।";
     default:
       return err instanceof Error ? err.message : "Authentication में समस्या आई।";
   }
@@ -110,6 +112,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     return unsubscribe;
   }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleOnline = () => {
+      void syncProfile().catch(() => {
+        // Keep current user state if reconnect sync still hits transient error
+      });
+    };
+    window.addEventListener("online", handleOnline);
+    return () => window.removeEventListener("online", handleOnline);
+  }, [syncProfile]);
 
   const signInWithGoogle = useCallback(
     async (options?: { acceptedLegal?: boolean }): Promise<AuthResult> => {

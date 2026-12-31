@@ -21,6 +21,7 @@ import PWAInstallButton from "./components/PWAInstallButton";
 import { useAuth } from "./context/AuthContext";
 import { useInstalledApps } from "./context/InstalledAppsContext";
 import { useLanguage } from "./context/LanguageContext";
+import { testConnection } from "./firebase";
 import {
   getApprovedAppById,
   getApprovedApps,
@@ -96,11 +97,13 @@ function getInitialRouteFromLocation(): AppRoute {
 }
 
 export default function App() {
-  const { user, authReady, isAuthenticated, loading, logout } = useAuth();
+  const { user, authReady, isAuthenticated, loading, logout, refreshUser } =
+    useAuth();
   const {
     isInstalled,
     installApp,
     pruneMissingApps,
+    refreshInstalled,
     lastStartedDownload,
     clearLastStartedDownload,
   } = useInstalledApps();
@@ -169,6 +172,18 @@ export default function App() {
   useEffect(() => {
     void refreshStore();
   }, [refreshStore]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleOnline = () => {
+      void testConnection();
+      void refreshStore();
+      void refreshUser().catch(() => undefined);
+      void refreshInstalled();
+    };
+    window.addEventListener("online", handleOnline);
+    return () => window.removeEventListener("online", handleOnline);
+  }, [refreshInstalled, refreshStore, refreshUser]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;

@@ -80,6 +80,58 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export function isTransientFirestoreUnavailableError(error: unknown): boolean {
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? String((error as { code?: unknown }).code || "").toLowerCase()
+      : "";
+  if (code === "permission-denied" || code.endsWith("/permission-denied")) {
+    return false;
+  }
+  if (code === "unavailable" || code === "aborted" || code === "deadline-exceeded") {
+    return true;
+  }
+  const msg = (
+    error instanceof Error ? error.message : String(error || "")
+  ).toLowerCase();
+  if (msg.includes("permission-denied") || msg.includes("missing or insufficient permissions")) {
+    return false;
+  }
+  return (
+    msg.includes("the client is offline") ||
+    msg.includes("could not reach cloud firestore backend") ||
+    msg.includes("[code=unavailable]") ||
+    msg.includes("failed to get document because the client is offline") ||
+    msg.includes("network request failed")
+  );
+}
+
+async function withFirestoreReadRetry<T>(
+  operation: () => Promise<T>,
+  maxRetries = 2
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+      const isOffline =
+        typeof navigator !== "undefined" && navigator.onLine === false;
+      if (
+        attempt >= maxRetries ||
+        isOffline ||
+        !isTransientFirestoreUnavailableError(error)
+      ) {
+        throw error;
+      }
+      const delayMs = attempt === 0 ? 350 : 850;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError;
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
@@ -337,6 +389,56 @@ function mapInstalledAppDoc(
 
 const inFlightProfileSyncs = new Map<string, Promise<User>>();
 
+function readCachedUserProfile(uid: string): User | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(`mg_appstore_profile_${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as User;
+    return parsed && typeof parsed === "object" && parsed.uid === uid
+      ? parsed
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedUserProfile(profile: User): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      `mg_appstore_profile_${profile.uid}`,
+      JSON.stringify(profile)
+    );
+  } catch {
+    // Non-fatal storage quota fallback
+  }
+}
+
+function readCachedApprovedApps(): StoreApp[] | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem("mg_appstore_catalog_cache");
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as StoreApp[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedApprovedApps(apps: StoreApp[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      "mg_appstore_catalog_cache",
+      JSON.stringify(apps.slice(0, 120))
+    );
+  } catch {
+    // Non-fatal storage quota fallback
+  }
+}
+
 async function dispatchWelcomeEmailNotification(name: string): Promise<void> {
   try {
     const idToken = await auth.currentUser?.getIdToken();
@@ -384,19 +486,50 @@ async function syncUserProfileInternal(
   const userPath = `users/${uid}`;
   const privatePath = `users/${uid}/private/info`;
 
-  const userRef = doc(db, "users", uid);
-  let snap;
-  try {
-    snap = await getDoc(userRef);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, userPath);
-  }
-
   const email = (firebaseUser.email || "").trim().toLowerCase();
   const isBootstrappedAdmin =
     isBootstrappedAdminEmail(email) && firebaseUser.emailVerified;
   const adminBadgeCode =
     email === "mgappstore989@gmail.com" ? "MG-ADMIN-02" : "MG-ADMIN-01";
+
+  const userRef = doc(db, "users", uid);
+  let snap;
+  try {
+    snap = await withFirestoreReadRetry(() => getDoc(userRef));
+  } catch (error) {
+    if (isTransientFirestoreUnavailableError(error)) {
+      const cached = readCachedUserProfile(uid);
+      if (cached) {
+        return {
+          ...cached,
+          email: cached.email || firebaseUser.email || "",
+          role: isBootstrappedAdmin ? "admin" : cached.role,
+          developerIdCode:
+            cached.developerIdCode || (isBootstrappedAdmin ? adminBadgeCode : null),
+        };
+      }
+      const fallbackName = (
+        overrideDisplayName ||
+        firebaseUser.displayName ||
+        email.split("@")[0] ||
+        "MG Store User"
+      )
+        .trim()
+        .slice(0, VALIDATION_LIMITS.NAME_MAX);
+      return {
+        uid,
+        name: fallbackName,
+        email: firebaseUser.email || "",
+        role: isBootstrappedAdmin ? "admin" : "user",
+        developerIdCode: isBootstrappedAdmin ? adminBadgeCode : null,
+        country: null,
+        preferredLanguage: null,
+        acceptedTermsAt: options?.acceptedLegal ? new Date().toISOString() : null,
+        createdAt: new Date().toISOString(),
+      };
+    }
+    handleFirestoreError(error, OperationType.GET, userPath);
+  }
 
   if (!snap.exists()) {
     const displayName = (
@@ -434,7 +567,7 @@ async function syncUserProfileInternal(
     // Send Welcome email on first-ever account creation (Google or Email/Password)
     void dispatchWelcomeEmailNotification(displayName);
 
-    return {
+    const createdProfile: User = {
       uid,
       name: displayName,
       email: firebaseUser.email || "",
@@ -445,13 +578,15 @@ async function syncUserProfileInternal(
       acceptedTermsAt: options?.acceptedLegal ? new Date().toISOString() : null,
       createdAt: new Date().toISOString(),
     };
+    writeCachedUserProfile(createdProfile);
+    return createdProfile;
   }
 
   const data = snap.data();
   let privateEmail = firebaseUser.email || "";
   try {
     const privRef = doc(db, "users", uid, "private", "info");
-    const privSnap = await getDoc(privRef);
+    const privSnap = await withFirestoreReadRetry(() => getDoc(privRef));
     if (privSnap.exists()) {
       const privData = privSnap.data();
       if (typeof privData.email === "string" && privData.email) {
@@ -467,7 +602,9 @@ async function syncUserProfileInternal(
       await batch.commit();
     }
   } catch (privErr) {
-    handleFirestoreError(privErr, OperationType.GET, privatePath);
+    if (!isTransientFirestoreUnavailableError(privErr)) {
+      handleFirestoreError(privErr, OperationType.GET, privatePath);
+    }
   }
 
   if (isBootstrappedAdmin && data.role !== "admin") {
@@ -508,7 +645,7 @@ async function syncUserProfileInternal(
         ? adminBadgeCode
         : null;
 
-  return {
+  const resolvedProfile: User = {
     uid,
     name: String(data.name || firebaseUser.displayName || "User"),
     email: privateEmail,
@@ -522,6 +659,8 @@ async function syncUserProfileInternal(
     acceptedTermsAt,
     createdAt: formatTimestamp(data.createdAt),
   };
+  writeCachedUserProfile(resolvedProfile);
+  return resolvedProfile;
 }
 
 export async function updateUserPreferredLanguage(
@@ -551,16 +690,29 @@ export async function getApprovedApps(category = ""): Promise<StoreApp[]> {
       where("status", "==", "approved"),
       limit(250)
     );
-    const snapshot = await getDocs(q);
-    let apps = snapshot.docs.map((d) => mapAppDoc(d.id, d.data()));
+    const snapshot = await withFirestoreReadRetry(() => getDocs(q));
+    const allSorted = snapshot.docs
+      .map((d) => mapAppDoc(d.id, d.data()))
+      .sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+    writeCachedApprovedApps(allSorted);
     if (category) {
       const target = category.toLowerCase();
-      apps = apps.filter((a) => a.category.toLowerCase() === target);
+      return allSorted.filter((a) => a.category.toLowerCase() === target);
     }
-    return apps.sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
+    return allSorted;
   } catch (error) {
+    if (isTransientFirestoreUnavailableError(error)) {
+      const cached = readCachedApprovedApps();
+      if (cached) {
+        if (category) {
+          const target = category.toLowerCase();
+          return cached.filter((a) => a.category.toLowerCase() === target);
+        }
+        return cached;
+      }
+    }
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
@@ -568,7 +720,7 @@ export async function getApprovedApps(category = ""): Promise<StoreApp[]> {
 export async function getApprovedAppById(appId: string): Promise<StoreApp | null> {
   const path = `apps/${appId}`;
   try {
-    const snap = await getDoc(doc(db, "apps", appId));
+    const snap = await withFirestoreReadRetry(() => getDoc(doc(db, "apps", appId)));
     if (!snap.exists()) return null;
     const app = mapAppDoc(snap.id, snap.data());
     return app.status === "approved" ? app : null;
@@ -640,8 +792,8 @@ export async function getUserInstalledApps(
 ): Promise<InstalledAppRecord[]> {
   const path = `users/${userId}/installed`;
   try {
-    const snap = await getDocs(
-      query(collection(db, "users", userId, "installed"), limit(100))
+    const snap = await withFirestoreReadRetry(() =>
+      getDocs(query(collection(db, "users", userId, "installed"), limit(100)))
     );
     return snap.docs
       .map((d) => mapInstalledAppDoc(d.id, d.data()))
@@ -770,7 +922,7 @@ export async function getUserDownloadHistory(userId: string): Promise<DownloadRe
       where("userId", "==", userId),
       limit(50)
     );
-    const snapshot = await getDocs(q);
+    const snapshot = await withFirestoreReadRetry(() => getDocs(q));
     return snapshot.docs
       .map((d) => mapDownloadDoc(d.id, d.data()))
       .sort(
@@ -796,7 +948,7 @@ export async function getDeveloperDashboard(
             limit(50)
           );
 
-    const snapshot = await getDocs(q);
+    const snapshot = await withFirestoreReadRetry(() => getDocs(q));
     const apps = snapshot.docs
       .map((d) => mapAppDoc(d.id, d.data()))
       .sort(
@@ -1639,7 +1791,7 @@ export async function getAllAppsForAdmin(): Promise<StoreApp[]> {
   const path = "apps";
   try {
     const q = query(collection(db, path), limit(100));
-    const snapshot = await getDocs(q);
+    const snapshot = await withFirestoreReadRetry(() => getDocs(q));
     return snapshot.docs
       .map((d) => mapAppDoc(d.id, d.data()))
       .sort(
@@ -1766,7 +1918,9 @@ export async function submitAppReport(
 export async function getAllAppReportsForAdmin(): Promise<AppReport[]> {
   const path = "app_reports";
   try {
-    const snapshot = await getDocs(query(collection(db, path), limit(100)));
+    const snapshot = await withFirestoreReadRetry(() =>
+      getDocs(query(collection(db, path), limit(100)))
+    );
     return snapshot.docs
       .map((d) => mapAppReportDoc(d.id, d.data()))
       .sort(
@@ -1806,7 +1960,7 @@ export async function getAllManagedUsers(): Promise<User[]> {
   const path = "users";
   try {
     const q = query(collection(db, path), limit(50));
-    const snapshot = await getDocs(q);
+    const snapshot = await withFirestoreReadRetry(() => getDocs(q));
     const users: User[] = [];
     for (const d of snapshot.docs) {
       const data = d.data();
@@ -2169,7 +2323,9 @@ export async function getMyDeveloperRequest(
 ): Promise<DeveloperRequest | null> {
   const path = `developer_requests/${uid}`;
   try {
-    const snap = await getDoc(doc(db, "developer_requests", uid));
+    const snap = await withFirestoreReadRetry(() =>
+      getDoc(doc(db, "developer_requests", uid))
+    );
     if (!snap.exists()) return null;
     return mapDeveloperRequestDoc(snap.id, snap.data());
   } catch (error) {
@@ -2472,7 +2628,7 @@ export async function getAllDeveloperRequests(): Promise<DeveloperRequest[]> {
   const path = "developer_requests";
   try {
     const q = query(collection(db, path), limit(50));
-    const snapshot = await getDocs(q);
+    const snapshot = await withFirestoreReadRetry(() => getDocs(q));
     return snapshot.docs
       .map((d) => mapDeveloperRequestDoc(d.id, d.data()))
       .sort(
